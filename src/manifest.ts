@@ -8,6 +8,7 @@
 
 import fs from "node:fs"
 import path from "node:path"
+import { dotenvPath, expand, hasExpr, readDotenv } from "./env.ts"
 
 export type Kind = "compose" | "process" | "interactive" | "browser" | "emulator" | "simulator"
 
@@ -26,8 +27,14 @@ export interface Target {
 
 export interface Service {
   kind: Kind
-  /** Service TCP port (verification and reporting). */
+  /**
+   * Service TCP port (verification and reporting). In the file it may also be a
+   * `${VAR:-5432}` expression, resolved against the project's `.env` when the
+   * manifest is loaded: everything that reads a loaded manifest sees a number.
+   */
   port?: number
+  /** The `${VAR:-N}` text the manifest declared for `port`; set by the loader, never written back. */
+  portExpr?: string
   /** Working directory relative to the repo root (e.g. "../acme-api"). */
   cwd?: string
   /** Command for `process` / `interactive` services. */
@@ -75,6 +82,8 @@ export interface Loaded {
   localApplied: boolean
   /** The committed or local file exists but is not valid JSON (conflict markers, a typo…). */
   parseError?: string
+  /** `${VAR}` expressions that could not be resolved against the `.env` (no value, no default). */
+  exprProblems?: string[]
 }
 
 export const MANIFEST_REL = path.join(".opencode", "rundev.json")
@@ -247,8 +256,94 @@ export function load(root: string, file: string): Loaded {
   const raw = main.state === "ok" && main.value && typeof main.value === "object" ? main.value : { services: {} }
   const local = loc.state === "ok" ? loc.value : null
   const localApplied = Boolean(local && typeof local === "object")
-  const manifest: Manifest = mergeLocal({ ...raw, services: { ...(raw.services ?? {}) } }, local)
-  return { root, file, manifest, localApplied, ...(errors.length ? { parseError: errors.join("; ") } : {}) }
+  const merged: Manifest = mergeLocal({ ...raw, services: { ...(raw.services ?? {}) } }, local)
+  // `${VAR:-N}` ports become numbers here, once: the engine never sees an expression.
+  const { manifest, problems } = resolveExpressions(root, merged)
+  return {
+    root,
+    file,
+    manifest,
+    localApplied,
+    ...(errors.length ? { parseError: errors.join("; ") } : {}),
+    ...(problems.length ? { exprProblems: problems } : {}),
+  }
+}
+
+// ─────────────────────────────────────────────────────────── ports from the .env
+
+/**
+ * Where a service's `${VAR}` expressions are resolved: the `.env` next to its
+ * compose file (that is the one `docker compose` itself reads), or of its working
+ * directory for everything else.
+ */
+export function envDirFor(root: string, svc: Pick<Service, "cwd" | "kind" | "file">): string {
+  const cwd = svc.cwd ? path.resolve(root, svc.cwd) : root
+  if (svc.kind === "compose") {
+    const first = Array.isArray(svc.file) ? svc.file[0] : svc.file
+    if (first) return path.dirname(path.resolve(cwd, first))
+  }
+  return cwd
+}
+
+/**
+ * Resolves the `${VAR:-N}` expressions of `port`, `health` and `url` against the
+ * project's `.env` (never the process environment). The committed file keeps the
+ * expression; the loaded manifest gets the number, with the original text in
+ * `portExpr`. What cannot be resolved is left unresolved and reported, so a
+ * missing variable is a validation problem and never a silent default.
+ * Idempotent: a manifest without expressions comes back as it is.
+ */
+export function resolveExpressions(root: string, manifest: Manifest): { manifest: Manifest; problems: string[] } {
+  const problems: string[] = []
+  const services: Record<string, Service> = {}
+  const envs = new Map<string, Record<string, string>>()
+  const rel = (dir: string) => path.relative(root, dotenvPath(dir)) || ".env"
+  for (const [name, svc] of Object.entries(manifest.services ?? {})) {
+    const rawPort: unknown = svc.port
+    if (typeof rawPort !== "string" && !hasExpr(svc.health) && !hasExpr(svc.url)) {
+      services[name] = svc
+      continue
+    }
+    const dir = envDirFor(root, svc)
+    const vars = envs.get(dir) ?? (envs.set(dir, readDotenv(dir)), envs.get(dir) as Record<string, string>)
+    const next: Service = { ...svc }
+    if (typeof rawPort === "string") {
+      next.portExpr = rawPort
+      delete next.port
+      const r = expand(rawPort, vars)
+      if (r.unresolved.length) {
+        problems.push(`${name}: port "${rawPort}" needs ${r.unresolved.join(", ")} in ${rel(dir)} (it has no value and the expression no default)`)
+      } else {
+        const n = Number(r.value.trim())
+        if (r.value.trim() !== "" && Number.isInteger(n) && n >= 1 && n <= 65535) next.port = n
+        else problems.push(`${name}: port "${rawPort}" resolves to "${r.value}", which is not a TCP port`)
+      }
+    }
+    for (const key of ["health", "url"] as const) {
+      const text = svc[key]
+      if (!hasExpr(text)) continue
+      const r = expand(text as string, vars)
+      if (r.unresolved.length) {
+        problems.push(`${name}: ${key} "${text}" needs ${r.unresolved.join(", ")} in ${rel(dir)} (no value, no default)`)
+      } else next[key] = r.value
+    }
+    services[name] = next
+  }
+  return { manifest: { ...manifest, services }, problems }
+}
+
+/** The port a service listens on: `port`, or the one in its health URL. */
+export function listenPort(svc: Service): number | undefined {
+  if (svc.port !== undefined) return svc.port
+  if (!svc.health) return undefined
+  try {
+    const parsed = new URL(svc.health)
+    const port = Number(parsed.port)
+    if (Number.isInteger(port) && port > 0) return port
+    return parsed.protocol === "https:" ? 443 : 80
+  } catch {
+    return undefined
+  }
 }
 
 /** Services a bare `up` starts (names only; see `defaultPlan` for their targets). */
@@ -326,12 +421,17 @@ export function requiresOf(svc: Service | undefined, target?: string): string[] 
 /** Validates the manifest and returns readable problems. */
 export function validate(loaded: Loaded): string[] {
   const problems: string[] = []
-  const names = Object.keys(loaded.manifest.services)
+  // A manifest that did not come through `load` (apply validates what it is about
+  // to write) may still hold `${VAR}` expressions: resolve them like `load` does.
+  const resolved = resolveExpressions(loaded.root, loaded.manifest)
+  const manifest = resolved.manifest
+  problems.push(...(loaded.exprProblems ?? []), ...resolved.problems)
+  const names = Object.keys(manifest.services)
   const kinds = KINDS
   if (loaded.parseError) problems.push(`invalid JSON — ${loaded.parseError}`)
   else if (names.length === 0) problems.push("no services declared")
   for (const name of names) {
-    const svc = loaded.manifest.services[name]
+    const svc = manifest.services[name]
     if (!svc.kind) problems.push(`${name}: missing "kind"`)
     else if (!kinds.includes(svc.kind)) problems.push(`${name}: unknown kind "${svc.kind}"`)
     if (svc.kind === "compose") {
@@ -373,9 +473,9 @@ export function validate(loaded: Loaded): string[] {
     }
   }
   // `default` entries may carry a target: "app@ios".
-  for (const ref of loaded.manifest.default ?? []) {
+  for (const ref of manifest.default ?? []) {
     const { name, target } = parseServiceRef(ref)
-    const svc = loaded.manifest.services[name]
+    const svc = manifest.services[name]
     if (!svc) problems.push(`default: "${ref}" which does not exist`)
     else if (target && !svc.targets?.[target]) {
       problems.push(`default: "${ref}": ${name} has no target "${target}" (declared: ${Object.keys(svc.targets ?? {}).join(", ") || "none"})`)
@@ -392,7 +492,7 @@ export function validate(loaded: Loaded): string[] {
       return
     }
     visiting.push(name)
-    const svc = loaded.manifest.services[name]
+    const svc = manifest.services[name]
     const targets = svc?.targets ? Object.keys(svc.targets) : [undefined]
     for (const tname of targets) for (const dep of requiresOf(svc, tname)) if (names.includes(dep)) walk(dep)
     visiting.pop()

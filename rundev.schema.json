@@ -41,15 +41,16 @@
       "properties": {
         "kind": { "type": "string", "enum": ["compose", "process", "interactive", "browser", "emulator", "simulator"] },
         "port": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535,
-          "description": "Port the service listens on (compose: the published host port). Preflighted before every start: a taken port blocks the service instead of starting on top of it."
+          "anyOf": [
+            { "type": "integer", "minimum": 1, "maximum": 65535 },
+            { "type": "string", "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:?-[^}]*)?\\}" }
+          ],
+          "description": "Port the service listens on (compose: the published host port). Preflighted before every start: a taken port blocks the service instead of starting on top of it. Write a `${VAR:-5432}` expression ONLY when the project already reads that port from its `.env`/compose: rundev resolves it against the project's own `.env` (never the process environment), so everyone gets the default and a machine can differ with one line in its `.env`."
         },
         "cwd": { "type": "string", "description": "Working directory relative to the repo root." },
         "up": { "type": "string", "description": "Command for kind process/interactive." },
         "check": { "type": "string", "description": "Check command (exit 0 = up)." },
-        "health": { "type": "string", "description": "Health URL, probed with curl when there is no `check`." },
+        "health": { "type": "string", "description": "Health URL, probed with curl when there is no `check`. May carry the same `${VAR:-N}` as `port`." },
         "file": {
           "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
           "description": "kind compose: compose file(s)."
@@ -57,7 +58,7 @@
         "service": { "type": "string", "description": "kind compose: service name inside the compose file." },
         "avd": { "type": "string", "description": "kind emulator: AVD name (`flutter emulators`)." },
         "device": { "type": "string", "description": "kind simulator: device name or UDID (`xcrun simctl list`)." },
-        "url": { "type": "string", "description": "kind browser: URL to open." },
+        "url": { "type": "string", "description": "kind browser: URL to open. May carry the same `${VAR:-N}` as `port`." },
         "profile": { "type": "string", "description": "kind browser: Chrome profile directory." },
         "targets": { "type": "object", "additionalProperties": { "$ref": "#/$defs/target" } },
         "defaultTarget": { "type": "string", "description": "Target a bare `up` uses." },

@@ -26,6 +26,8 @@ import * as E from "../src/engine.ts"
 import { buildLine, defaultStrategy } from "../src/terminal.ts"
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "rundev-smoke-"))
+// the registry of ports is per machine: a test run must never read or write the real one
+process.env.RUNDEV_PROJECTS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "rundev-projects-"))
 let fails = 0
 
 function ok(name: string, cond: boolean, extra = "") {

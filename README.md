@@ -18,6 +18,7 @@ no orphaned processes left behind.
 /rundev init          # scan the repo and draft the manifest (once per repo)
 /rundev logs api      # follow a service log
 /rundev doctor        # validate the manifest, the environment and the declared ports
+/rundev ports         # this project's ports: standard? shared with another project? who holds them?
 ```
 
 Services take a target (`/rundev up app@ios`), and at a workspace root a member
@@ -164,6 +165,67 @@ simulators on, the app goes to **the declared one**, never to "the first". If th
 up the launch gets no `-d` and the plan says so. A pinned serial (`emulator-5554`) that is no longer
 connected is ignored in favour of the AVD: serials change between boots.
 
+### Ports
+
+The manifest **mirrors** the ports a project already has; it does not decide them. A tidy project keeps
+the industry defaults in git (web `80`, postgres `5432`, mysql `3306`, phpmyadmin `8080`, vite `5173`…),
+so everyone who clones it sees the same ports. When two projects of **yours** need the same port, the
+machine that runs both moves one of them in its own `.env` — and only if the project already reads that
+port from the environment, the way docker compose does:
+
+```yaml
+# docker-compose.yml (in git)
+ports: ["${DB_PORT:-5432}:5432"]
+```
+```jsonc
+// .opencode/rundev.json (in git)
+"db": { "kind": "compose", "file": "docker-compose.yml", "service": "postgres", "port": "${DB_PORT:-5432}" }
+```
+```sh
+# .env (this machine only): the port and the URL that points at it change together
+DB_PORT=5435
+DATABASE_URL=postgres://postgres:postgres@localhost:5435/app
+```
+
+rundev resolves `port` (and the same `${…}` inside `health` and `url`) against the project's **own** `.env`
+file — never the environment of the process that runs it, never a commented-out line — so the committed
+manifest keeps the default and the machine follows its `.env`. A variable with no value and no default is a
+validation problem, not a guess. `init` writes an expression only when the compose or the `.env` **already**
+has it (a compose `"${DB_PORT:-5432}:5432"`, a `PORT=8000` for a process); a project that does not use
+`.env` for ports gets plain numbers, and rundev never creates variables.
+
+**A project with no `.env`** gets no variables and no `${…}`: git keeps the standard ports in the compose and in
+the manifest, and this machine keeps its own in a gitignored `docker-compose.override.yml` (`ports: !override`)
+plus `.opencode/rundev.local.json`, which lists the override in `file` (rundev calls compose with `-f`, so the
+override is not picked up on its own) and sets the local `port`. `ports` reads the compose files together, so it
+reports no mismatch for it.
+
+**rundev diagnoses; it does not change ports.** Moving one is the project's work (compose, `.env`, the code and
+the other projects that point at it), done by that project's own agent with the care it needs:
+
+```
+/rundev ports                 # this project against every other project rundev knows
+/rundev ports --all           # every port that two known projects both declare
+/rundev ports --index ~/Git   # once: register the manifests under a directory
+```
+```
+rundev ports · upch-red-api · compared with 11 other known projects
+  db   :5432   standard ✔  also: cdt-api:postgres · now: free
+  api  :8000   —           also: cdt-api:api, pirqay:api · now: in use by pirqay:api (rundev project ~/Git/PIRQAY/pirqay)
+
+shared: 2 of 2 ports also declared by other projects — they cannot run at the same time as those.
+if they must run together: db → 5435, api → 8001 (free now and declared by no manifest rundev knows).
+```
+
+It knows what manifests say, nothing else. Each run of rundev in a project records that project's resolved ports
+in `~/.cache/opencode-rundev/projects/` (one small file each; only the port that was used, never a `.env` value;
+only the project you are in is written). Other projects are read as **last known** values, shown with their age
+once it is more than an hour, and an entry whose manifest no longer exists is dropped. When a port is taken, `up` and
+`status` name the project that holds it (by its container's compose directory or the process's working directory)
+instead of a bare pid — and still never stop it. The suggested alternative is the next port nobody declares and
+nothing listens on (`5432 → 5433`, `80 → 8080`). `ports` also flags a compose that publishes something else than the
+manifest says, with the exact `rundev_apply` patch. `RUNDEV_PROJECTS_DIR` moves the registry (tests use it).
+
 ### Machine overrides
 
 Machine-specific values are detected for you: `init` runs `flutter emulators` / `xcrun simctl list`
@@ -288,7 +350,7 @@ messages and would be answered in the next turn.
 
 ## Tools for the agent
 
-The same engine is exposed as tools (`status`, `up`, `down`, `logs`, `env`, `doctor`, `scan`, `apply`;
+The same engine is exposed as tools (`status`, `up`, `down`, `logs`, `env`, `doctor`, `ports`, `scan`, `apply`;
 `tools.rundev.*` in Code Mode, `rundev_*` outside it). `up` and `status` are *pinned*, so the model sees
 their signatures instead of having to search for them, and the descriptions are generated from **the
 place the session is in**, so the agent sees the services, their targets and the workspace without
@@ -345,6 +407,9 @@ Use the rundev tools:
   `switchEnv: true` when the user asked for that target. Never read or edit `.env` yourself.
 - `rundev_apply({ patch: {...} })` — add/change a service or target; validated and it reports
   exactly what changed (never rewrite the file by hand).
+- `rundev_ports()` — read-only JSON: which ports are standard, which other known projects declare the same
+  one, who holds it now, a free alternative, and the table of standard ports per image. rundev only suggests:
+  moving a port is the project's work (compose, `.env`, the code and consumers that point at it) — ask first.
 ```
 
 Without that paragraph the agent has to discover the tools, the manifest and the device names on its

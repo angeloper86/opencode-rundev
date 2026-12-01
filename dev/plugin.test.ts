@@ -9,17 +9,26 @@
 
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import plugin from "../src/index.ts"
 import { listClients, registerClient } from "../src/clients.ts"
+import { expand, parseDotenv } from "../src/env.ts"
 import { pickHostTerminal } from "../src/ghostty.ts"
+import { conflictsOf, standardFor, suggestPort } from "../src/ports.ts"
+import { ago, claimsOn, findPortOwner, listProjects, record, type ProjectEntry } from "../src/registry.ts"
+import { hostPortOf, parseCompose, scan } from "../src/scan.ts"
+import { AGENT_SKILL, MANIFEST_SKILL } from "../src/skills.ts"
 import { findManifest } from "../src/manifest.ts"
 import { buildLine, parseStrategy } from "../src/terminal.ts"
 
 process.env.RUNDEV_NO_TIMELINE = "1" // never mirror a test report into a real session
 const clientsDir = fs.mkdtempSync(path.join(os.tmpdir(), "rundev-clients-"))
 process.env.RUNDEV_CLIENTS_DIR = clientsDir
+// the registry of ports is per machine: a test run must never read or write the real one
+const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), "rundev-projects-"))
+process.env.RUNDEV_PROJECTS_DIR = projectsDir
 
 let fails = 0
 let count = 0
@@ -126,6 +135,16 @@ await test("from a member, `api` + `app@android` is the user's own sentence: no 
   assert.match(out, /acme-app/)
   assert.ok(out.indexOf("acme-api") < out.indexOf("acme-app"), "the api comes before the app")
   assert.ok(out.indexOf("emulator") < out.indexOf("app  "), "the emulator comes before the app")
+})
+
+await test("the agent is told, in the skill and in `up`, that a resume notice is not a request to start", async () => {
+  assert.match(AGENT_SKILL, /Resuming is not a request/)
+  assert.match(AGENT_SKILL, /Continue from where you left off/)
+  assert.match(AGENT_SKILL, /\*\*ask\*\*/)
+  const p = await load(path.join(base, "acme", "acme-app"))
+  const up = (p.tools.find((t: any) => t.name === "up") as any).description as string
+  assert.match(up, /only when the user asked for it in this conversation/)
+  assert.match(up, /not a request/)
 })
 
 await test("from a member, `acme-api:api` and a bare `app@android` both work", async () => {
@@ -461,6 +480,356 @@ await test("old strategy names keep working, and the line keeps its cd guard", (
   assert.match(buildLine({ cwd: `/re'po"$x`, command: "x", label: "y" }, false) ?? "", /^echo '\[rundev\] y' && x$/)
 })
 
+// ═══════════════════════════════════════ ports: the .env, the registry, the diagnosis
+// Ports in the 46xxx range are never used by anything real: the free-port checks hit a real `lsof`.
+const proj = (name: string, manifest: unknown, files: Record<string, string> = {}) => {
+  const dir = path.join(base, "ports", name)
+  write(path.join(dir, ".opencode/rundev.json"), manifest)
+  for (const [file, content] of Object.entries(files)) write(path.join(dir, file), content)
+  return dir
+}
+const svc = (port: number | string, extra: Record<string, unknown> = {}) => ({ kind: "process", up: "sleep 1", port, ...extra })
+/** What a project looks like to the others: it ran rundev once. */
+const known = (dir: string) => assert.equal(record(findManifest(dir) as any) || true, true)
+
+await test("a ${VAR:-N} reads the project's own .env: the active line only, never a comment or the process environment", () => {
+  process.env.RP_DB_PORT = "49999" // must be ignored
+  try {
+    const dir = proj(
+      "env-resolve",
+      { version: 1, services: { db: svc("${RP_DB_PORT:-46001}", { health: "http://localhost:${RP_DB_PORT:-46001}/h" }) } },
+      { ".env": "# RP_DB_PORT=1\n" },
+    )
+    let db = (findManifest(dir) as any).manifest.services.db
+    assert.equal(db.port, 46001, "a commented line and the process environment do not count: the default does")
+    assert.equal(db.health, "http://localhost:46001/h", "health carries the same expression")
+    assert.equal(db.portExpr, "${RP_DB_PORT:-46001}")
+    write(path.join(dir, ".env"), "RP_DB_PORT=46005 # this machine\n")
+    db = (findManifest(dir) as any).manifest.services.db
+    assert.equal(db.port, 46005)
+    assert.equal(db.health, "http://localhost:46005/h")
+    assert.deepEqual(parseDotenv("A=1\nexport B='x y'\n# C=3\nD=\"4\" # c\nA=2"), { A: "2", B: "x y", D: "4" })
+    assert.equal(expand("${X:-a}-${Y-b}-${Z:-c}", { Y: "", Z: "" }).value, "a--c", ":- takes the default for an empty value, - only for an unset one")
+    assert.deepEqual(expand("${NOPE}", {}).unresolved, ["NOPE"])
+  } finally {
+    delete process.env.RP_DB_PORT
+  }
+})
+
+await test("the committed file keeps the expression: apply writes ${VAR:-N} as written, and refuses a variable with no value", async () => {
+  const dir = proj("env-apply", { version: 1, services: { a: svc(46010) } })
+  const p = await load(dir)
+  const refused = await p.call("apply", { patch: { services: { w: svc("${RP_NOPE}") } } })
+  assert.match(refused, /not written/)
+  assert.match(refused, /port "\$\{RP_NOPE\}" needs RP_NOPE in \.env/)
+  assert.match(await p.call("apply", { patch: { services: { w: svc("${RP_OK:-46011}") } } }), /added: w/)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, ".opencode/rundev.json"), "utf8")).services.w.port, "${RP_OK:-46011}")
+  assert.match(await p.call("status", {}), /:46011/, "everything that reads the manifest sees the number")
+  assert.match(await (await load(proj("env-missing", { services: { db: svc("${RP_NOPE}") } }))).call("status", {}), /port "\$\{RP_NOPE\}" needs RP_NOPE/)
+})
+
+await test("the compose parser reads interpolation, an ip prefix, the long syntax, and skips what has no single host port", () => {
+  const text = [
+    "services:",
+    "  db:",
+    "    image: postgres:16",
+    "    ports:",
+    '      - "${DB_PORT:-5432}:5432"',
+    "  web:",
+    "    image: nginx",
+    "    ports:",
+    '      - "127.0.0.1:8080:80/tcp"',
+    "      # a comment inside the list",
+    "      - 3000-3005:3000-3005",
+    '      - "9000"',
+    "  api:",
+    "    ports:",
+    "      - target: 80",
+    '        published: "8081"',
+    "      - target: 81",
+    "        published: ${API_PORT:-8082}",
+    "        protocol: tcp",
+  ].join("\n")
+  const parsed = parseCompose(text)
+  assert.deepEqual(parsed.db.ports, ["${DB_PORT:-5432}"])
+  assert.equal(parsed.db.image, "postgres:16")
+  assert.deepEqual(parsed.web.ports, ["8080"], "the ip prefix and /tcp are not the port; a range and a bare container port are not one port")
+  assert.deepEqual(parsed.api.ports, ["8081", "${API_PORT:-8082}"])
+  assert.equal(hostPortOf("${A:-1}:2"), "${A:-1}")
+  assert.equal(hostPortOf("5432"), undefined)
+  // a compose indented with 4 spaces is the same compose
+  const four = parseCompose(
+    ["services:", "    app:", "        image: nginx:alpine", "        ports:", '            - "80:80"', "    mysql:", "        image: mysql:8.0", "        ports:", '            - "${DB_PORT:-3306}:3306"'].join("\n"),
+  )
+  assert.deepEqual(Object.keys(four), ["app", "mysql"])
+  assert.deepEqual([four.app.image, four.app.ports], ["nginx:alpine", ["80"]])
+  assert.deepEqual(four.mysql.ports, ["${DB_PORT:-3306}"])
+})
+
+await test("init writes ${VAR:-N} only where the project already has the variable; otherwise plain numbers, and never an invented one", () => {
+  // a compose that already reads its port from the environment: copied as it is
+  const withEnv = proj(
+    "scan-env",
+    {},
+    {
+      "docker-compose.yml": 'services:\n  postgres:\n    image: postgres:16\n    ports:\n      - "${RP_I:-46091}:5432"\n',
+      ".env": "RP_I=46092\n",
+    },
+  )
+  const a = scan(withEnv)
+  assert.equal((a.draft.services.postgres as any).port, "${RP_I:-46091}")
+  // a compose with plain ports: plain numbers — no variable is made up
+  const plain = proj("scan-plain", {}, { "docker-compose.yml": 'services:\n  postgres:\n    image: postgres:16\n    ports:\n      - "46095:5432"\n', ".env": "SECRET=1\n" })
+  assert.equal(scan(plain).draft.services.postgres.port, 46095)
+  assert.ok(!JSON.stringify(scan(plain).draft).includes("${"))
+  // `${VAR}` with no default and no value cannot be resolved: no port, and it says so
+  const unset = proj("scan-unset", {}, { "docker-compose.yml": 'services:\n  postgres:\n    ports:\n      - "${RP_UNSET}:5432"\n' })
+  const u = scan(unset)
+  assert.equal(u.draft.services.postgres.port, undefined)
+  assert.ok(u.notes.some((n) => /RP_UNSET.*no value in \.env and no default/.test(n)), u.notes.join("\n"))
+  // a server whose port the project's own .env already defines follows it; one without gets nothing
+  const server = proj("scan-server", {}, { "package.json": '{"scripts":{"dev":"node x"}}', ".env": "PORT=46093\n" })
+  const s = scan(server).draft.services.app as any
+  assert.equal(s.port, "${PORT:-46093}")
+  assert.equal(s.health, "http://localhost:${PORT:-46093}")
+  const bare = proj("scan-bare", {}, { "package.json": '{"scripts":{"dev":"node x"}}' })
+  assert.equal(scan(bare).draft.services.app.port, undefined)
+})
+
+await test("the registry keeps the resolved port (never the variable), writes only on a change, and forgets a manifest that is gone", () => {
+  const dir = proj("reg-one", { services: { db: svc("${RP_REG:-46020}") } }, { ".env": "RP_REG=46021\nOTHER_SECRET=hunter2\n" })
+  const loaded = findManifest(dir) as any
+  assert.equal(record(loaded), true)
+  const entry = listProjects().find((e) => e.name === "reg-one") as ProjectEntry
+  assert.equal(entry.services.db.port, 46021)
+  const stored = fs.readdirSync(projectsDir).map((f) => fs.readFileSync(path.join(projectsDir, f), "utf8")).find((t) => t.includes("reg-one")) as string
+  assert.ok(!/RP_REG|hunter2|OTHER_SECRET/.test(stored), `no variable, no .env value: ${stored}`)
+  assert.equal(record(loaded), false, "unchanged: nothing is rewritten")
+  write(path.join(dir, ".env"), "RP_REG=46022\n")
+  assert.equal(record(findManifest(dir) as any), true, "the machine moved the port: the entry follows")
+  assert.equal(listProjects().find((e) => e.name === "reg-one")?.services.db.port, 46022)
+  // "seen" is the file's mtime: an unchanged run only touches it
+  const file = path.join(projectsDir, fs.readdirSync(projectsDir).find((f) => fs.readFileSync(path.join(projectsDir, f), "utf8").includes("reg-one")) as string)
+  const old = new Date(Date.now() - 3 * 86_400_000)
+  fs.utimesSync(file, old, old)
+  assert.equal(ago(listProjects().find((e) => e.name === "reg-one")?.seenAt), "3d ago")
+  record(findManifest(dir) as any)
+  assert.equal(ago(listProjects().find((e) => e.name === "reg-one")?.seenAt), "", "a run refreshes it")
+  fs.rmSync(path.join(dir, ".opencode/rundev.json"))
+  assert.ok(!listProjects().some((e) => e.name === "reg-one"), "the manifest is gone: so is the entry")
+  assert.ok(!fs.existsSync(file))
+})
+
+await test("rundev writes only the project it runs in: the others stay as they were last known", async () => {
+  const a = proj("solo-a", { services: { api: svc(46030) } })
+  const b = proj("solo-b", { services: { api: svc(46031) } })
+  await (await load(a)).call("status", {})
+  const names = listProjects().map((e) => e.name)
+  assert.ok(names.includes("solo-a"))
+  assert.ok(!names.includes("solo-b"), "b never ran rundev: it is not invented")
+  assert.equal(claimsOn(46030, listProjects(), b)[0]?.project, "solo-a")
+  // a broken manifest says nothing: its last known values stay
+  known(b)
+  write(path.join(b, ".opencode/rundev.json"), "<<<<<<< HEAD\n{")
+  await (await load(b)).call("status", {})
+  assert.equal(listProjects().find((e) => e.name === "solo-b")?.services.api.port, 46031)
+})
+
+await test("a free alternative skips what other manifests declare and what is taken now", async () => {
+  assert.equal(await suggestPort(46040, new Set([46041, 46042])), 46043)
+  assert.equal(await suggestPort(46040, new Set(), async (p) => p !== 46041), 46042, "46041 is held by something")
+  assert.equal(await suggestPort(80, new Set([8080])), 8081, "a privileged port moves to its 8000 form")
+  assert.equal(await suggestPort(5432, new Set()), 5433)
+})
+
+await test("--all groups the ports two projects declare, and not the ones one project declares twice", () => {
+  const e = (name: string, services: Record<string, number>): ProjectEntry => ({
+    root: `/x/${name}`,
+    name,
+    services: Object.fromEntries(Object.entries(services).map(([k, port]) => [k, { port, kind: "compose" }])),
+  })
+  const { conflicts, ports, projects } = conflictsOf([e("a", { db: 5432, web: 80 }), e("b", { db: 5432 }), e("c", { x: 7000, y: 7000 })])
+  assert.deepEqual(conflicts.map((c) => c.port), [5432])
+  assert.deepEqual(conflicts[0].claims.map((c) => `${c.project}:${c.service}`), ["a:db", "b:db"])
+  assert.equal(ports, 3)
+  assert.equal(projects, 3)
+})
+
+await test("who holds a port: a process by its directory, a container by its compose directory — from the registry, with no Docker", async () => {
+  const entries: ProjectEntry[] = [
+    { root: "/work/cdt-api", name: "cdt-api", services: { postgres: { port: 5432, kind: "compose", compose: "pg" }, api: { port: 8000, kind: "process" } } },
+    { root: "/work/cdt-api/tools/inner", name: "inner", services: { api: { port: 8000, kind: "process" } } },
+  ]
+  const probes = {
+    cwd: async (pid: number) => (pid === 11 ? "/work/cdt-api/src" : pid === 12 ? "/work/cdt-api/tools/inner/x" : "/"),
+    containers: async (port: number) => (port === 5432 ? [{ name: "c1", workingDir: "/work/cdt-api", service: "pg" }] : []),
+  }
+  assert.deepEqual(await findPortOwner(8000, [11], { entries, probes }), { project: "cdt-api", root: "/work/cdt-api", service: "api", via: "process" })
+  assert.equal((await findPortOwner(8000, [12], { entries, probes }))?.project, "inner", "the deepest project wins")
+  const docker = await findPortOwner(5432, [99], { entries, probes })
+  assert.deepEqual(docker, { project: "cdt-api", root: "/work/cdt-api", service: "postgres", via: "docker" })
+  assert.equal(await findPortOwner(7000, [99], { entries, probes }), undefined, "nobody rundev knows")
+})
+
+await test("`up` and `status` name the rundev project that holds a port, and never touch it", async () => {
+  const holder = proj("holder", { services: { api: svc(46041) } })
+  const wanter = proj("wanter", { services: { web: svc(46041, { up: "sleep 300" }) } })
+  known(holder)
+  const keep = process.cwd()
+  process.chdir(holder) // the listener below is this process: it lives in the holder's directory
+  const server = net.createServer()
+  await new Promise<void>((resolve) => server.listen(46041, "127.0.0.1", resolve))
+  try {
+    const p = await load(wanter)
+    const up = await p.call("up", { services: ["web"], dryRun: true })
+    assert.match(up, /blocked/)
+    assert.match(up, /port 46041 is already in use by holder:api \(rundev project .*holder\), not started from here/, up)
+    assert.match(up, /\/rundev down in holder/)
+    assert.match(await p.call("status", {}), /port 46041 held by holder:api \(rundev project/)
+    assert.match(await p.run("ports"), /now: in use by holder:api \(rundev project/)
+  } finally {
+    server.close()
+    process.chdir(keep)
+  }
+})
+
+await test("`ports`: shared with whom, a free alternative — and no word about .env in a project that does not use it", async () => {
+  known(proj("pb", { services: { db: svc(46050), api: svc(46052) } }))
+  const pa = proj("pa", { services: { db: svc(46050), api: svc(46051) } })
+  known(pa)
+  const out = await (await load(pa)).run("ports")
+  assert.match(out, /rundev ports · pa · compared with \d+ other known project/)
+  assert.match(out, /db\s+:46050\s+—\s+also: pb:db · now: free/)
+  assert.match(out, /api\s+:46051\s+—\s+not shared/)
+  assert.match(out, /shared: 1 of 2 ports/)
+  assert.match(out, /db → 46053/, "46051 and 46052 are declared by manifests: the first free one is 46053")
+  assert.ok(!/environment|\$\{/.test(out), `this project does not read ports from .env, so none is suggested:\n${out}`)
+  assert.match(out, /project's decision/)
+})
+
+await test("`ports` offers the variable only to a project that already reads its ports from the environment", async () => {
+  known(proj("pf", { services: { db: svc(46060) } }))
+  // it already follows a variable: the answer is "set it in .env", no manifest change
+  const follows = proj("pe", { services: { db: svc("${RP_PE:-46060}") } }, { ".env": "RP_PE=46060\n" })
+  known(follows)
+  const a = await (await load(follows)).run("ports")
+  assert.match(a, /↳ port \$\{RP_PE:-46060\} \(follows the project's \.env\)/)
+  assert.match(a, /it already follows RP_PE — set it to 4606\d in \.env/)
+  // plain manifest, but the project keeps a *_PORT in its .env: the standard-default pattern is offered
+  known(proj("ph", { services: { db: svc(46070) } }))
+  const uses = proj("pg", { services: { db: svc(46070) } }, { ".env": "DB_PORT=46070\n" })
+  known(uses)
+  const b = await (await load(uses)).run("ports")
+  assert.match(b, /already reads ports from the environment; `\$\{DB_PORT:-46070\}` keeps 46070 as the default/)
+})
+
+await test("`ports` for the agent is JSON: the rows, the standard ports per image, and what an agent must do", async () => {
+  const p = await load(proj("pj", { services: { db: svc(46080) } }))
+  const json = JSON.parse(await p.call("ports", {}))
+  assert.equal(json.rows[0].port, 46080)
+  assert.ok(json.standardPorts.some((s: any) => s.label === "PostgreSQL" && s.ports[0] === 5432))
+  assert.ok(json.guidance.some((g: string) => /Ask the user before editing/.test(g)))
+  const all = JSON.parse(await p.call("ports", { all: true }))
+  assert.ok(Array.isArray(all.conflicts))
+  assert.ok(p.tools.some((t) => t.name === "ports"))
+})
+
+await test("`ports --all` lists the ports two known projects both declare", async () => {
+  known(proj("qa", { services: { db: svc(46090) } }))
+  known(proj("qb", { services: { db: svc(46090) } }))
+  const out = await (await load(proj("qb", { services: { db: svc(46090) } }))).run("ports --all")
+  assert.match(out, /46090\s+qa:db · qb:db/)
+  assert.match(out, /Ports declared by one project only are not listed/)
+})
+
+await test("a compose that publishes something else than the manifest says is flagged, with the exact patch; image → standard port", async () => {
+  const dir = proj(
+    "mismatch",
+    { services: { db: { kind: "compose", file: "docker-compose.yml", service: "db", port: 46100 } } },
+    {
+      "docker-compose.yml": 'services:\n  db:\n    image: postgres:16\n    ports:\n      - "${RP_M:-46100}:5432"\n',
+      ".env": "RP_M=46101\n",
+    },
+  )
+  const out = await (await load(dir)).run("ports")
+  assert.match(out, /db\s+:46100\s+standard 5432/, "postgres belongs on 5432")
+  assert.match(out, /! db: the compose publishes \$\{RP_M:-46100\} \(→ 46101 here\) but the manifest says 46100/)
+  assert.match(out, /"port":"\$\{RP_M:-46100\}"/, "the project already reads the variable, so the patch follows it")
+  assert.deepEqual(standardFor({ kind: "compose" }, "postgis/postgis:16"), { label: "PostgreSQL", ports: [5432] })
+  assert.equal(standardFor({ kind: "compose" }, "myorg/custom-app"), undefined, "only images it knows")
+  assert.deepEqual(standardFor({ kind: "process", up: "yarn vite --host" }), { label: "Vite", ports: [5173] })
+})
+
+await test("init, apply, doctor and scan say when a port is shared — and none of them refuses to write for it", async () => {
+  known(proj("sx", { services: { app: svc(46110) } }))
+  // init: a project with a server whose .env already defines PORT
+  const dir = path.join(base, "ports", "init-shared")
+  write(path.join(dir, "package.json"), '{"scripts":{"dev":"node x"}}')
+  write(path.join(dir, ".env"), "PORT=46110\n")
+  const p = await load(dir)
+  const init = await p.run("init")
+  assert.match(init, /wrote \.opencode\/rundev\.json/)
+  assert.match(init, /app: port 46110 is also declared by sx:app/, init)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, ".opencode/rundev.json"), "utf8")).services.app.port, "${PORT:-46110}")
+  assert.ok(listProjects().some((e) => e.name === "init-shared"), "init puts the project in the registry")
+  // doctor
+  assert.match(await p.call("doctor", {}), /shared ports: \n- app: port 46110 is also declared by sx:app/)
+  // scan hands the sharing to the agent
+  assert.equal(JSON.parse(await p.call("scan", {})).portClaims[0].alsoDeclaredBy[0].project, "sx")
+  // apply: written, with a warning for the service it touched
+  const applied = await p.call("apply", { patch: { services: { worker: { kind: "process", up: "sleep 1", port: 46110 } } } })
+  assert.match(applied, /added: worker/)
+  assert.match(applied, /ports: worker: port 46110 is also declared by sx:app/)
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dir, ".opencode/rundev.json"), "utf8")).services.worker)
+})
+
+await test("`ports --index <dir>` registers every manifest under it, once, and reports a broken one", async () => {
+  const idx = path.join(base, "indexed")
+  write(path.join(idx, "one/.opencode/rundev.json"), { services: { a: svc(46120) } })
+  write(path.join(idx, "group/two/.opencode/rundev.json"), { services: { b: svc(46121) } })
+  write(path.join(idx, "broken/.opencode/rundev.json"), "{ nope")
+  write(path.join(idx, "node_modules/x/.opencode/rundev.json"), { services: { c: svc(46122) } })
+  const out = await (await load(idx)).run(`ports --index ${idx}`)
+  assert.match(out, /indexed .*: 3 manifests found — 2 read, 1 skipped/)
+  assert.match(out, /one\s+:46120/)
+  assert.match(out, /two\s+:46121/)
+  assert.match(out, /broken.*invalid JSON/)
+  const names = listProjects().map((e) => e.name)
+  assert.ok(names.includes("one") && names.includes("two"))
+  assert.ok(!names.includes("x"), "node_modules is not searched")
+})
+
+await test("at a workspace root `ports` covers every member; the skills tell the agent the rules", async () => {
+  const p = await load(acme)
+  const out = JSON.parse(await p.call("ports", {}))
+  assert.deepEqual(out.projects.map((r: any) => r.project), ["acme-api", "acme-app"], "every member, each against the others")
+  assert.equal(out.projects[0].rows[0].port, 45951)
+  assert.deepEqual(out.projects[1].rows, [], "a member that declares no port has nothing to show")
+  assert.match(MANIFEST_SKILL, /Moving a port is the project's work, not rundev's/)
+  assert.match(MANIFEST_SKILL, /Never introduce \`\.env\` variables the project does not use/)
+  assert.match(AGENT_SKILL, /rundev project <path>/)
+})
+
+await test("a compose override in `file` (`ports: !override`) is what `ports` compares: no false mismatch, and a real one is still caught", async () => {
+  const base = 'services:\n  db:\n    image: mysql:8.0\n    ports:\n      - "3306:3306"\n'
+  const override = 'services:\n  db:\n    ports: !override\n      - "46130:3306"\n'
+  assert.deepEqual(parseCompose(override).db.ports, ["46130"], "the merge tag on `ports:` is not a reason to lose the list")
+  const files = { "docker-compose.yml": base, "docker-compose.override.yml": override }
+  const svcFile = { kind: "compose", file: "docker-compose.yml", service: "db" }
+  // machine patch lists the override: the published port is 46130, the manifest says 46130 → consistent
+  const ok = proj("ovr-ok", { services: { db: { ...svcFile, port: 3306 } } }, {
+    ...files,
+    ".opencode/rundev.local.json": { services: { db: { file: ["docker-compose.yml", "docker-compose.override.yml"], port: 46130 } } },
+  })
+  const good = await (await load(ok)).run("ports")
+  assert.match(good, /db\s+:46130\s+standard 3306/, good)
+  assert.ok(!/the compose publishes/.test(good), `no false mismatch:\n${good}`)
+  // the same override on disk but NOT listed: compose publishes 3306 and the manifest says 46131 → flagged
+  const bad = proj("ovr-bad", { services: { db: { ...svcFile, port: 46131 } } }, files)
+  assert.match(await (await load(bad)).run("ports"), /the compose publishes 3306 .* but the manifest says 46131/)
+})
+
 fs.rmSync(clientsDir, { recursive: true, force: true })
+fs.rmSync(projectsDir, { recursive: true, force: true })
 console.log(`\n${fails === 0 ? `TODO OK ✔ (${count} tests)` : `${fails} of ${count} FAILED ✗`}`)
 process.exit(fails === 0 ? 0 : 1)

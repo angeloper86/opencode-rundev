@@ -8,6 +8,7 @@
 
 import { Plugin } from "@opencode/plugin"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import {
   LOCAL_REL,
@@ -38,9 +39,11 @@ import { scan } from "./scan.ts"
 import { listTerminals, pickHostTerminal } from "./ghostty.ts"
 import { copyLine, detectStrategy, openPanel, parseStrategy, type TerminalStrategy } from "./terminal.ts"
 import { AGENT_SKILL, MANIFEST_SKILL } from "./skills.ts"
+import * as R from "./registry.ts"
+import { claimLines, conflictsOf, indexProjects, portClaims, portsFor, portsJson, renderConflicts, renderIndex, renderPorts } from "./ports.ts"
 
 /** Verbs whose report is also mirrored into the session timeline. */
-const TIMELINE_VERBS = new Set(["init", "up", "down", "status", "doctor", "env", "uninstall"])
+const TIMELINE_VERBS = new Set(["init", "up", "down", "status", "doctor", "env", "ports", "uninstall"])
 /** Verbs that can address several repos of a workspace. */
 const WORKSPACE_VERBS = new Set(["status", "up", "down", "logs", "env", "doctor"])
 
@@ -317,6 +320,14 @@ export default Plugin.define({
 
     let catalog: Catalog = describeLocation(ctx.location?.directory ?? process.cwd())
 
+    // The registry of ports is kept by use: whatever project rundev runs in records itself.
+    try {
+      const here = findManifest(ctx.location?.directory ?? process.cwd())
+      if (here) R.record(here)
+    } catch {
+      /* a registry is a courtesy */
+    }
+
     async function refreshCatalog() {
       catalog = describeLocation(ctx.location?.directory ?? process.cwd())
       try {
@@ -479,8 +490,11 @@ export default Plugin.define({
         const port = E.listenPort(svc)
         if (port === undefined) continue
         const check = await E.checkPort(port)
-        ports.push(`${name}:${port} ${check.free ? "free" : `taken by ${check.pids.join(", ") || "?"}`}`)
+        const holder = check.owner ? R.describeOwner(check.owner, loaded.root) : check.pids.join(", ") || "?"
+        ports.push(`${name}:${port} ${check.free ? "free" : `taken by ${holder}`}`)
       }
+      // Ports another known project declares too: they cannot run at the same time.
+      const claims = await portClaims(loaded).catch(() => [])
       const simUi = kinds.has("simulator") ? await E.simulatorUiApp() : null
       // A device name copied from another machine is the commonest reason an app never starts.
       const machine: string[] = []
@@ -504,6 +518,7 @@ export default Plugin.define({
       lines.push(
         `binaries: ${found.length ? found.join(" · ") : "(none needed)"}`,
         `ports: ${ports.length ? ports.join(" · ") : "(none declared)"}`,
+        `shared ports: ${claims.length ? `\n- ${claimLines(claims).join("\n- ")}` : "none ✔"}`,
       )
       if (simUi) lines.push(`simulator ui: ${simUi.name}${simUi.path ? ` (${simUi.path})` : " (LaunchServices)"}`)
       lines.push(`env: ${env ? `sections ${env.sections.join(", ") || "(none)"} · active: ${env.active ?? "none"}` : "no .env"}`)
@@ -530,6 +545,7 @@ export default Plugin.define({
     async function runWorkspace(verb: string, c: WsCtx, rc: Rc): Promise<string> {
       const title = `rundev · workspace ${c.ws.workspace.name ?? path.basename(c.ws.root)} (${c.members.length} repos)`
       const deps = c.ws.workspace.dependencies ?? {}
+      for (const m of c.members) R.record(m.loaded)
       const { selection, errors } = resolveTokens(c, rc.tokens, rc.flags)
 
       if (errors.length) {
@@ -753,6 +769,46 @@ export default Plugin.define({
       return lines.join("\n")
     }
 
+    // ── ports ──────────────────────────────────────────────────────────────
+    const home = (p: string) => (p === "~" ? os.homedir() : p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p)
+
+    /**
+     * `ports`: this project's ports against the other projects rundev knows, plus who
+     * holds them now. `--all` is the machine-wide map of shared ports; `--index <dir>`
+     * registers the manifests under a directory once. It reports and suggests, never changes.
+     */
+    async function portsVerb(rc: Rc, payload: any): Promise<string> {
+      const json = Boolean(payload?.json)
+      const at = rc.argv.findIndex((a) => a === "--index" || a.startsWith("--index="))
+      if (at >= 0) {
+        const inline = rc.argv[at].startsWith("--index=") ? rc.argv[at].slice("--index=".length) : ""
+        const next = rc.argv[at + 1]
+        const given = inline || (next && !next.startsWith("--") ? next : "")
+        const result = indexProjects(path.resolve(rc.dir, home(given || ".")))
+        return json ? JSON.stringify(result, null, 2) : renderIndex(result)
+      }
+
+      const found = findManifest(rc.dir)
+      if (found) R.record(found)
+      const c = found ? null : wsContext(rc.dir)
+      if (c) for (const m of c.members) R.record(m.loaded)
+
+      if (rc.flags.has("all")) {
+        const entries = R.listProjects()
+        return json ? JSON.stringify(conflictsOf(entries), null, 2) : renderConflicts(entries)
+      }
+      // at a workspace root: every member, each against everything else
+      if (c && !c.me) {
+        const reports = []
+        for (const m of c.members) reports.push(await portsFor(m.loaded))
+        return json ? portsJson(reports) : reports.map(renderPorts).join("\n\n")
+      }
+      const resolved = resolveManifest(rc.dir)
+      if ("error" in resolved) return resolved.error
+      const report = await portsFor(resolved)
+      return json ? portsJson(report) : renderPorts(report)
+    }
+
     // ── one entry point for command + tools ────────────────────────────────
     async function execute(
       verb: string,
@@ -871,12 +927,17 @@ export default Plugin.define({
 
         // light the sidebar right away (snapshot of what is already running)
         const after = findManifest(target)
+        let claims: Awaited<ReturnType<typeof portClaims>> = []
         if (after) {
           try {
             await E.statusAll(after)
           } catch {
             /* ignore */
           }
+          // This project joins the registry, and says which of its ports another known project also declares.
+          R.record(after)
+          claims = await portClaims(after).catch(() => [])
+          notes.push(...claimLines(claims))
         }
         await refreshCatalog()
         const notesText = notes.length ? `\n\nTo complete:\n- ${notes.join("\n- ")}` : ""
@@ -885,7 +946,7 @@ export default Plugin.define({
         // manifest, explains its choices and writes it with `rundev_apply` after approval.
         if (guided && sessionID) {
           const facts = JSON.stringify(
-            { root: target, draft: s.draft, notes: s.notes, signals: s.signals, workspaceMembers: membersWithManifest(target) },
+            { root: target, draft: s.draft, notes: s.notes, signals: s.signals, portClaims: claims, workspaceMembers: membersWithManifest(target) },
             null,
             2,
           )
@@ -907,6 +968,8 @@ export default Plugin.define({
               "- Set `port` on every service that listens: rundev refuses to start on a taken port.",
               "- Use service-level `requires` for order (`web` requires `api`). Only the documented fields exist: anything else is ignored and rejected.",
               "- If there are member repos, propose `rundev.workspace.json` with `members` and only the `dependencies` you are sure about.",
+              "- `portClaims` lists ports another known project also declares. That is a warning, not an error: tell me, offer the suggested alternative and **ask**. rundev never changes a port; moving one is the project's work (compose, `.env`, the code that points at it), so propose it with the care this project needs and apply it only after I approve.",
+              "- Do not introduce `.env` variables the project does not already use. A `${VAR:-N}` in the draft came from the project's own compose or `.env`; keep it.",
               "",
               "Then: explain your choices in 3-5 lines (health path, what is optional, any cross-repo dependency), ask me to approve, and only after my confirmation write it with the `rundev_apply` tool (you can also pass `local` for machine values and `workspace` for the workspace file).",
               "A draft is already on disk; `rundev_apply` validates it before writing.",
@@ -966,6 +1029,7 @@ export default Plugin.define({
         const committed = existing ? readJsonStrict(existing.file) : null
         const local = existing ? readJsonStrict(path.join(existing.root, LOCAL_REL)) : null
         const ws = findWorkspace(dir)
+        if (existing) R.record(existing)
         return JSON.stringify(
           {
             root: target,
@@ -976,6 +1040,8 @@ export default Plugin.define({
             draft: s.draft,
             notes: s.notes,
             signals: s.signals,
+            // ports another known project also declares (rundev only reports; see rundev_ports)
+            portClaims: existing ? await portClaims(existing).catch(() => []) : [],
             workspace: ws ? { ...ws.workspace, root: ws.root, problems: validateWorkspace(ws) } : null,
             workspaceMembers: membersWithManifest(target),
           },
@@ -1085,15 +1151,23 @@ export default Plugin.define({
         } catch {
           /* ignore */
         }
+        // What was written is now what this project declares: keep the registry in step,
+        // and say (never refuse) when a port it touched is also declared by another project.
+        R.record(loaded)
+        const claims = await portClaims(loaded, { only: [...diff.added, ...diff.changed] }).catch(() => [])
         await refreshCatalog()
         return [
           `wrote ${written.join(" + ")} (${notes.join(" · ")})`,
           ...(lines.length ? lines : ["services: unchanged"]),
           "problems: none ✔",
+          ...claimLines(claims).map((l) => `ports: ${l}`),
           "",
           "next: rundev_status, then rundev_up for what changed",
         ].join("\n")
       }
+
+      // Which ports this project uses, who else declares them, who holds them now.
+      if (verb === "ports") return portsVerb(rc, payload)
 
       // ── several repos: the workspace root, or a member talking about another one ──
       if (WORKSPACE_VERBS.has(verb)) {
@@ -1109,6 +1183,7 @@ export default Plugin.define({
       const resolved = resolveManifest(dir)
       if ("error" in resolved) return resolved.error
       const loaded = resolved
+      R.record(loaded) // keeps this project's ports current for the others to compare with
 
       switch (verb) {
         case "status": {
@@ -1151,8 +1226,8 @@ export default Plugin.define({
         }
         default:
           return (
-            `verbs: init · up · status · down · logs · doctor · env · uninstall\n` +
-            `examples:\n  /rundev init --guided   (let the agent propose the manifest)\n  /rundev up\n  /rundev up app@ios\n  /rundev up --dry-run app@ios   (plan: ports, commands, device)\n  /rundev up app --force   (relaunch the panel it already opened)\n  /rundev up api app@ios   (from inside a workspace member: api may live in another member)\n  /rundev up acme-app:app@ios   (member:service@target)\n  /rundev down --all\n  /rundev logs api\n  /rundev uninstall --dry-run`
+            `verbs: init · up · status · down · logs · doctor · env · ports · uninstall\n` +
+            `examples:\n  /rundev init --guided   (let the agent propose the manifest)\n  /rundev up\n  /rundev up app@ios\n  /rundev up --dry-run app@ios   (plan: ports, commands, device)\n  /rundev up app --force   (relaunch the panel it already opened)\n  /rundev up api app@ios   (from inside a workspace member: api may live in another member)\n  /rundev up acme-app:app@ios   (member:service@target)\n  /rundev down --all\n  /rundev logs api\n  /rundev ports   (this project's ports: standard? shared with other projects? who holds them now?)\n  /rundev ports --all   (every port two known projects both declare)\n  /rundev ports --index ~/Git   (register the manifests under a directory, once)\n  /rundev uninstall --dry-run`
           )
       }
     }
@@ -1161,7 +1236,7 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "rundev",
-        description: "Repo dev environment: init · up · status · down · logs · doctor · env · uninstall",
+        description: "Repo dev environment: init · up · status · down · logs · doctor · env · ports · uninstall",
         execute: async ({ sessionID, prompt }: any) => {
           const raw = String(prompt?.text ?? "").trim()
           const argv = raw.split(/\s+/).filter(Boolean)
@@ -1238,7 +1313,7 @@ export default Plugin.define({
         ...pinned,
         name: "up",
         description: [
-          `Starts the missing local services declared in .opencode/rundev.json.`,
+          `Starts the missing local services declared in .opencode/rundev.json. Call it only when the user asked for it in this conversation: a restart/"continue where you left off" notice or an old request that was already stopped is not a request — check status and ask.`,
           `Services accept a target ("app@<target>") and, in a workspace, a member ("member:service@target"); a bare service name resolves to the member that declares it, from the root or from inside any member. Declared requires and workspace dependencies come up first, and every port is preflighted: a port taken by another process blocks the start instead of failing later.`,
           `Idempotent and safe to call in parallel: it never reopens a panel it already launched (force relaunches), and "starting" means it is booting — wait and check status, do not call it again. The app's panel opens in the terminal that hosts this session, never in another window. dryRun reports the plan without starting anything.`,
           catalog.text,
@@ -1350,9 +1425,23 @@ export default Plugin.define({
       })
       editor.add({
         ...toolBase,
+        name: "ports",
+        description:
+          "Read-only diagnosis of this project's ports, as JSON: for each service its port (and the ${VAR:-N} it follows in .env, if any), whether it is the standard one for its image, which OTHER known projects declare the same port (their last known values), who holds it right now, a free alternative nobody declares, and whether the project's compose and the manifest disagree. Also the table of standard ports per image, for configuring docker. `all: true` is the machine-wide map of ports two projects both declare. rundev only reports and suggests: changing a port is the project's work (compose, .env, the code and the projects that point at it) — do it with the project's own care, and ask the user first.",
+        input: {
+          type: "object",
+          properties: { all: { type: "boolean", description: "Every port declared by two or more known projects, instead of this project's own" } },
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => ({
+          content: await execute("ports", input?.all ? ["--all"] : [], context?.sessionID, { json: true }),
+        }),
+      })
+      editor.add({
+        ...toolBase,
         name: "scan",
         description:
-          "Read-only facts for writing a rundev manifest: `manifest` is the committed .opencode/rundev.json, `local` the machine overrides, `effective` what actually runs, plus `problems`, the detected `draft`, `notes`, `signals` and the workspace. It never writes.",
+          "Read-only facts for writing a rundev manifest: `manifest` is the committed .opencode/rundev.json, `local` the machine overrides, `effective` what actually runs, plus `problems`, the detected `draft`, `notes`, `signals`, `portClaims` (ports another known project also declares) and the workspace. It never writes.",
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async (_input, context: any) => ({
           content: await execute("scan", [], context?.sessionID),

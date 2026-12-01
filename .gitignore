@@ -1,3 +1,4 @@
 .opencode/.rundev/
 node_modules/
 *.log
+.opencode/rundev.local.json

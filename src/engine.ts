@@ -13,6 +13,7 @@ import path from "node:path"
 import { interruptPanel, probePanel } from "./ghostty.ts"
 import {
   composeFiles,
+  listenPort,
   quoteForTyping,
   readJsonStrict,
   requiresOf,
@@ -21,6 +22,9 @@ import {
   type Service,
   type Target,
 } from "./manifest.ts"
+import { describeOwner, findPortOwner, sameProject, type PortOwner } from "./registry.ts"
+
+export { listenPort }
 
 // ────────────────────────────────────────────────────────────── runtime helpers
 
@@ -594,6 +598,8 @@ export interface PortCheck {
   pids: number[]
   /** Docker containers that publish the port, when what listens is Docker's own proxy. */
   containers?: string[]
+  /** The rundev project behind the listener, when the registry knows it. */
+  owner?: PortOwner
 }
 
 /** Containers publishing this HOST port (`docker ps --filter publish=`), by name. */
@@ -615,25 +621,24 @@ export async function checkPort(port: number): Promise<PortCheck> {
     pids.map(async (pid) => (await run("/bin/ps", ["-o", "comm=", "-p", String(pid)], { timeoutMs: 3_000 })).out.trim()),
   )
   const containers = names.some((n) => /docker/i.test(n)) ? await dockerContainersOnPort(port) : []
-  return { port, free: false, pids, ...(containers.length ? { containers } : {}) }
+  // Is the holder another project rundev knows? (its registry entry, never its files)
+  const owner = await findPortOwner(port, pids).catch(() => undefined)
+  return { port, free: false, pids, ...(containers.length ? { containers } : {}), ...(owner ? { owner } : {}) }
 }
 
-/** The port a service listens on: `port`, or the one in its health URL. */
-export function listenPort(svc: Service): number | undefined {
-  if (svc.port !== undefined) return svc.port
-  if (!svc.health) return undefined
-  try {
-    const parsed = new URL(svc.health)
-    const port = Number(parsed.port)
-    if (Number.isInteger(port) && port > 0) return port
-    return parsed.protocol === "https:" ? 443 : 80
-  } catch {
-    return undefined
+/**
+ * A port conflict: who holds it and what to do. When the holder is another rundev
+ * project it is named, with where it lives; rundev only says so, it never stops it.
+ */
+export function portConflictDetail(check: PortCheck, selfRoot?: string): string {
+  if (check.owner) {
+    const mine = selfRoot !== undefined && sameProject(check.owner, selfRoot)
+    const who = describeOwner(check.owner, selfRoot)
+    const fix = mine
+      ? "it is this project's own service but rundev did not start it — stop it first (see /rundev status)"
+      : `bring it down there (/rundev down in ${check.owner.project}), or change the port in one of the two projects (/rundev ports shows free alternatives)`
+    return `port ${check.port} is already in use by ${who}, not started from here — ${fix}`
   }
-}
-
-/** A port conflict: who holds it and how to inspect it. */
-export function portConflictDetail(check: PortCheck): string {
   const who = check.containers?.length
     ? `Docker container ${check.containers.join(", ")} (pid ${check.pids.join(", ")})`
     : check.pids.length
@@ -1254,11 +1259,15 @@ export async function statusOf(loaded: Loaded, name: string): Promise<ServiceSta
     const holders = base.port !== undefined ? await portPids(base.port) : []
     if (holders.length) {
       const healthy = await checkCommand(loaded, svc)
+      const owner = base.port !== undefined ? await findPortOwner(base.port, holders).catch(() => undefined) : undefined
+      const heldBy = owner
+        ? `port ${base.port} held by ${describeOwner(owner, loaded.root)}, not started from here`
+        : `port ${base.port} held by pid ${holders.join(", ")}, not started by rundev`
       return {
         ...base,
         state: "external",
         detail:
-          `port ${base.port} held by pid ${holders.join(", ")}, not started by rundev` +
+          heldBy +
           (healthy === true ? " · its health check passes" : healthy === false ? " · and it does not pass the health check" : ""),
         holders,
       }
@@ -1739,7 +1748,7 @@ async function upLocked(loaded: Loaded, names: string[], opts: UpOptions): Promi
         ours = check.pids.includes(st.pid) || groups.includes(st.pid)
       }
       if (!check.free && !ours) {
-        const detail = portConflictDetail(check)
+        const detail = portConflictDetail(check, loaded.root)
         emitEv({ type: "event", level: "error", service: name, message: detail })
         return { name, action: "blocked", detail }
       }
