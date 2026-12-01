@@ -1690,7 +1690,9 @@ async function upLocked(loaded: Loaded, names: string[], opts: UpOptions): Promi
       svc.kind === "interactive" &&
       needs(name).some((dep) => {
         const kind = loaded.manifest.services[dep]?.kind
-        return (kind === "emulator" || kind === "simulator") && (results.get(dep) ?? opts.attempted?.get(dep))?.action === "started"
+        // Both places: a device warmed up in parallel is `started` in `attempted`, while in this run's own
+        // `results` it already reads `already` (it was up by the time its turn came).
+        return (kind === "emulator" || kind === "simulator") && [results.get(dep), opts.attempted?.get(dep)].some((r) => r?.action === "started")
       })
     const force = Boolean(opts.force) || retarget || bootedNow
     if (st.state === "starting" && !force) {

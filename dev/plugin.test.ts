@@ -878,6 +878,52 @@ exit 0
   }
 })
 
+await test("…also when the emulator is warmed up in parallel because the member waits for another repo (laif-flutter waits for laif-app)", async () => {
+  const bin = path.join(base, "fakebin-snap2")
+  const flag = path.join(base, "snap2-emulator.flag")
+  write(path.join(bin, "flutter"), `#!/bin/sh\ntouch "${flag}"\n`)
+  write(
+    path.join(bin, "adb"),
+    `#!/bin/sh
+case "$*" in
+  "devices") if [ -f "${flag}" ]; then printf 'List of devices attached\\nemulator-5604\\tdevice\\n'; else printf 'List of devices attached\\n'; fi ;;
+  "-s emulator-5604 emu avd name") printf 'snap2_avd\\nOK\\n' ;;
+  *"getprop sys.boot_completed") printf '1\\n' ;;
+  *"emu kill") rm -f "${flag}" ;;
+esac
+exit 0
+`,
+  )
+  fs.chmodSync(path.join(bin, "flutter"), 0o755)
+  fs.chmodSync(path.join(bin, "adb"), 0o755)
+  const oldPath = process.env.PATH
+  process.env.PATH = `${bin}:${oldPath}`
+  process.env.RUNDEV_FLUTTER = path.join(bin, "flutter")
+  process.env.RUNDEV_STRATEGY = "print"
+  const ws = path.join(base, "snapws")
+  write(path.join(ws, "rundev.workspace.json"), { name: "snapws", members: ["s-api", "s-app"], dependencies: { "s-app": ["s-api"] } })
+  write(path.join(ws, "s-api/.opencode/rundev.json"), { version: 1, services: { api: { kind: "process", up: "sleep 304" } } })
+  write(path.join(ws, "s-app/.opencode/rundev.json"), {
+    version: 1,
+    services: {
+      emulator: { kind: "emulator", avd: "snap2_avd" },
+      app: { kind: "interactive", up: "flutter run", check: "true", requires: ["emulator"] },
+    },
+  })
+  try {
+    fs.rmSync(flag, { force: true })
+    const out = await (await load(ws)).call("up", { services: ["s-app:app"], wait: 9000 })
+    assert.equal(out.split("\n").filter((l) => /^\s+\S+\s+emulator\s/.test(l)).length, 1, `one emulator line:\n${out}`)
+    assert.match(out, /ok\s+emulator\s+started/, out)
+    assert.ok(!/app\s+already/.test(out), `the member's emulator was booted by this run (warm-up): its app was not launched:\n${out}`)
+    assert.match(out, /flutter run/, "it went on to launch the app")
+  } finally {
+    await (await load(ws)).call("down", { all: true })
+    process.env.PATH = oldPath
+    delete process.env.RUNDEV_FLUTTER
+  }
+})
+
 fs.rmSync(clientsDir, { recursive: true, force: true })
 fs.rmSync(projectsDir, { recursive: true, force: true })
 console.log(`\n${fails === 0 ? `TODO OK ✔ (${count} tests)` : `${fails} of ${count} FAILED ✗`}`)
