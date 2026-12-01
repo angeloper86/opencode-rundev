@@ -829,6 +829,55 @@ await test("a compose override in `file` (`ports: !override`) is what `ports` co
   assert.match(await (await load(bad)).run("ports"), /the compose publishes 3306 .* but the manifest says 46131/)
 })
 
+// ═══════════════ an emulator that rundev just booted may hand back an app it did not launch
+await test("an app that answers its check right after rundev booted the emulator was restored from a snapshot: it is launched, not 'already up'", async () => {
+  const bin = path.join(base, "fakebin-snap")
+  const flag = path.join(base, "snap-emulator.flag")
+  write(path.join(bin, "flutter"), `#!/bin/sh\ntouch "${flag}"\n`)
+  write(
+    path.join(bin, "adb"),
+    `#!/bin/sh
+case "$*" in
+  "devices") if [ -f "${flag}" ]; then printf 'List of devices attached\\nemulator-5602\\tdevice\\n'; else printf 'List of devices attached\\n'; fi ;;
+  "-s emulator-5602 emu avd name") printf 'snap_avd\\nOK\\n' ;;
+  *"getprop sys.boot_completed") printf '1\\n' ;;
+  *"emu kill") rm -f "${flag}" ;;
+esac
+exit 0
+`,
+  )
+  fs.chmodSync(path.join(bin, "flutter"), 0o755)
+  fs.chmodSync(path.join(bin, "adb"), 0o755)
+  const oldPath = process.env.PATH
+  process.env.PATH = `${bin}:${oldPath}`
+  process.env.RUNDEV_FLUTTER = path.join(bin, "flutter")
+  process.env.RUNDEV_STRATEGY = "print" // never open a panel or touch the clipboard from a test
+  try {
+    // `check: "true"` always passes: exactly what `pidof com.app` does once the snapshot has brought the process back
+    const dir = proj("snapshot-app", {
+      version: 1,
+      services: {
+        emulator: { kind: "emulator", avd: "snap_avd" },
+        app: { kind: "interactive", up: "flutter run", check: "true", requires: ["emulator"] },
+      },
+    })
+    const p = await load(dir)
+    fs.rmSync(flag, { force: true })
+    const booted = await p.call("up", { services: ["app"], wait: 9000 })
+    assert.match(booted, /ok\s+emulator\s+started/, booted)
+    assert.ok(!/app\s+already/.test(booted), `the emulator was booted by this run: the app was not launched by rundev, so it is not "already up":\n${booted}`)
+    assert.match(booted, /flutter run/, "it went on to launch the app")
+    // an emulator that was ALREADY up is the person's own session: the app answering its check is genuinely up
+    assert.ok(fs.existsSync(flag), "the emulator is up now")
+    const later = await p.call("up", { services: ["app"], wait: 9000 })
+    assert.match(later, /=\s+emulator\s+already/, later)
+    assert.match(later, /=\s+app\s+already/, `an app on an emulator rundev did not just boot stays untouched:\n${later}`)
+  } finally {
+    process.env.PATH = oldPath
+    delete process.env.RUNDEV_FLUTTER
+  }
+})
+
 fs.rmSync(clientsDir, { recursive: true, force: true })
 fs.rmSync(projectsDir, { recursive: true, force: true })
 console.log(`\n${fails === 0 ? `TODO OK ✔ (${count} tests)` : `${fails} of ${count} FAILED ✗`}`)

@@ -1681,7 +1681,18 @@ async function upLocked(loaded: Loaded, names: string[], opts: UpOptions): Promi
     // An explicit `app@ios` over a panel opened for `android` is a real request:
     // relaunch there instead of answering "already up".
     const retarget = Boolean(wanted && panel?.target && panel.target !== wanted)
-    const force = Boolean(opts.force) || retarget
+    // A device that THIS run just booted can come back with its snapshot, app included: the app's
+    // `check` passes (the process is there) although nothing launched it, and it is the build the
+    // person last left running, not the one the manifest asks for (another API url, old code). Such an
+    // app is launched, never reported "already up". A device that was already up is the person's own
+    // session and stays untouched.
+    const bootedNow =
+      svc.kind === "interactive" &&
+      needs(name).some((dep) => {
+        const kind = loaded.manifest.services[dep]?.kind
+        return (kind === "emulator" || kind === "simulator") && (results.get(dep) ?? opts.attempted?.get(dep))?.action === "started"
+      })
+    const force = Boolean(opts.force) || retarget || bootedNow
     if (st.state === "starting" && !force) {
       // Still booting (a previous `up` timed out, or an agent retried): wait for
       // it. Restarting here would kill it before it ever answers, forever.
@@ -1720,7 +1731,11 @@ async function upLocked(loaded: Loaded, names: string[], opts: UpOptions): Promi
         type: "event",
         level: "warn",
         service: name,
-        message: retarget ? `open for ${panel?.target} → switching to ${wanted}` : "already up → relaunching (--force)",
+        message: retarget
+          ? `open for ${panel?.target} → switching to ${wanted}`
+          : bootedNow && !opts.force
+            ? "its device was just booted by this run, so what answers the check was restored with the device's snapshot, not launched → launching it"
+            : "already up → relaunching (--force)",
       })
       if (svc.kind === "process" && !opts.dryRun) await stopProcess(loaded.root, name, { signal: opts.signal })
     } else if (st.state === "running") {
