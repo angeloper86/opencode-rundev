@@ -14,6 +14,7 @@ no orphaned processes left behind.
 /rundev up            # start whatever is missing (idempotent, port-preflighted, non-blocking)
 /rundev up --dry-run  # the plan: ports, commands, resolved device — starts nothing
 /rundev status        # what is up, who owns it, what is left orphaned, which ports are taken
+/rundev reload app    # hot restart (R) of a running app in its own panel: no new panel, no new build
 /rundev down          # stop everything the manifest declares, verify, report
 /rundev init          # scan the repo and draft the manifest (once per repo)
 /rundev logs api      # follow a service log
@@ -143,7 +144,7 @@ stopped, it does not belong in the manifest.
 | `compose` | A `docker compose` service | `docker compose ps` | `docker compose stop` (never `-v`) |
 | `process` | A host server (`yarn dev`, `deno task dev`) | pidfile + `check`/`health` | SIGTERM to the group, then verify |
 | `browser` | Chrome with the project profile | `pgrep` by profile | closes only that profile |
-| `interactive` | Something that opens a panel (`flutter run`) | `check` when declared, otherwise the panel itself (Ghostty tells whether it is still there and still running) | rundev forgets the panel |
+| `interactive` | Something that opens a panel (`flutter run`) | `check` when declared, otherwise the panel itself (Ghostty tells whether it is still there and still running) | Ctrl+C in its panel, then the panel is closed |
 | `emulator` | An Android AVD | `adb devices` + `adb emu avd name` (the **declared** AVD, any case) | `adb emu kill` of **the one rundev booted**, fire-and-forget |
 | `simulator` | An iOS simulator | `xcrun simctl list booted` (the **declared** device, by name or udid) | `xcrun simctl shutdown` of **the one rundev booted** |
 
@@ -276,10 +277,19 @@ instructions, not modified.
   if **rundev booted it** (it leaves a marker); the iPhone you had open for another project is left
   alone. A process whose launcher exited but whose children kept serving is still stopped (rundev looks
   at the process group, not only the pid it recorded).
-- **`down` stops the app in its panel.** For a panel rundev opened, Ctrl+C is sent **to that terminal**
-  (by id, whatever has the focus) and only while something other than a shell prompt is running there:
-  a pane that is already back at its prompt is never interrupted. `down --close` also closes the pane
-  once what ran in it has ended; it never closes one that is still running.
+- **`down` stops the app in its panel and closes it.** For a panel rundev opened, Ctrl+C is sent **to that
+  terminal** (by id, whatever has the focus) and only while something other than a shell prompt is running
+  there: a pane that is already back at its prompt is never interrupted. Then the pane is closed once what
+  ran in it has ended; it is never closed while something still runs. `down --keep` leaves it open.
+- **One app, one panel.** `up --force` relaunches an app **in the panel it already has** (Ctrl+C, then the
+  command again), and so does `up` for an app that ended and left its panel at the prompt; a new panel opens
+  only when the old one is gone. If Ctrl+C does not end what runs there, nothing is typed and nothing new
+  opens: the answer says so.
+- **`reload` changes the code, not the panel.** `/rundev reload app` sends `R` (a hot restart; `--hot` sends
+  `r`, a hot reload) to the app's own panel, by id: no new panel, no new build. It knows the key of
+  `flutter run` (also through `fvm`); for any other command it says to use `up --force`. It never launches
+  anything, and rundev cannot read the panel: the result shows there and on the device. A change to
+  dependencies, native code, assets, `.env` or `--dart-define` needs `up --force`.
 - **It never deletes volumes or data.**
 - **A broken manifest is never "empty"**: a `rundev.json` that is not valid JSON (a git conflict, a typo)
   is reported as such, and `rundev_apply` refuses to patch over it instead of erasing what it held.
@@ -350,7 +360,7 @@ messages and would be answered in the next turn.
 
 ## Tools for the agent
 
-The same engine is exposed as tools (`status`, `up`, `down`, `logs`, `env`, `doctor`, `ports`, `scan`, `apply`;
+The same engine is exposed as tools (`status`, `up`, `reload`, `down`, `logs`, `env`, `doctor`, `ports`, `scan`, `apply`;
 `tools.rundev.*` in Code Mode, `rundev_*` outside it). `up` and `status` are *pinned*, so the model sees
 their signatures instead of having to search for them, and the descriptions are generated from **the
 place the session is in**, so the agent sees the services, their targets and the workspace without
@@ -401,8 +411,11 @@ Use the rundev tools:
   this session's own terminal; do not open one yourself. `starting` means it is booting: wait and
   call `rundev_status`, do not call `up` again.
 - `rundev_up({ dryRun: true, services: [...] })` — the plan, starts nothing.
-- `rundev_down({})` — stops what rundev started, the app in its panel included (never a
-  simulator/emulator you had open).
+- `rundev_reload({ services: ["app"] })` — after a code change in a running app: a hot restart in its
+  own panel. Do not relaunch the app to see a change; `rundev_up` with `force: true` (same panel, full
+  build) is for dependencies, native code, assets, `.env` or `--dart-define`.
+- `rundev_down({})` — stops what rundev started, the app in its panel included, and closes that panel
+  (never a simulator/emulator you had open).
 - A target that needs another `.env` section (`ANDROID`/`IOS`): call `rundev_up` again with
   `switchEnv: true` when the user asked for that target. Never read or edit `.env` yourself.
 - `rundev_apply({ patch: {...} })` — add/change a service or target; validated and it reports

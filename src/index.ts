@@ -43,9 +43,9 @@ import * as R from "./registry.ts"
 import { claimLines, conflictsOf, indexProjects, portClaims, portsFor, portsJson, renderConflicts, renderIndex, renderPorts } from "./ports.ts"
 
 /** Verbs whose report is also mirrored into the session timeline. */
-const TIMELINE_VERBS = new Set(["init", "up", "down", "status", "doctor", "env", "ports", "uninstall"])
+const TIMELINE_VERBS = new Set(["init", "up", "reload", "down", "status", "doctor", "env", "ports", "uninstall"])
 /** Verbs that can address several repos of a workspace. */
-const WORKSPACE_VERBS = new Set(["status", "up", "down", "logs", "env", "doctor"])
+const WORKSPACE_VERBS = new Set(["status", "up", "down", "reload", "logs", "env", "doctor"])
 
 // ────────────────────────────────────────────────────────────────── arguments
 
@@ -366,6 +366,7 @@ export default Plugin.define({
       switch (action) {
         case "started":
         case "stopped":
+        case "reloaded":
           return "ok "
         case "already":
           return "=  "
@@ -392,7 +393,7 @@ export default Plugin.define({
 
     // ── interactive launches: open the panel, then verify the declared check ─
     function makeLaunchFn(loaded: Loaded, rc: Rc) {
-      return async (plan: E.LaunchPlan): Promise<E.LaunchResult> => {
+      return async (plan: E.LaunchPlan, previous?: E.PanelState): Promise<E.LaunchResult> => {
         const r = await openPanel({
           cwd: plan.cwd,
           command: plan.command,
@@ -402,8 +403,9 @@ export default Plugin.define({
           dir: rc.dir,
           direction: rc.direction,
           focus: rc.focus,
+          reuse: previous?.terminalId,
         })
-        if (!r.ok) return { ok: false, detail: r.detail }
+        if (!r.ok) return { ok: false, detail: r.detail, keepPrevious: r.keepPrevious }
         // Nothing was started: the command is on the clipboard (no scriptable terminal).
         if (r.manual) return { ok: true, manual: true, detail: r.detail }
 
@@ -621,6 +623,16 @@ export default Plugin.define({
         return out.join("\n")
       }
 
+      if (verb === "reload") {
+        for (const sel of selection.values()) {
+          section(sel.member)
+          const names = sel.names.length ? sel.names : E.interactiveNames(sel.member.loaded)
+          if (!names.length) lines.push("    no interactive service (an app panel) to reload")
+          else lines.push(...(await E.reload(sel.member.loaded, names, { hot: rc.flags.has("hot"), targets: sel.targets })).map(resultLine))
+        }
+        return `${lines.join("\n")}\n\n(${((Date.now() - t0) / 1000).toFixed(1)}s)`
+      }
+
       if (verb === "logs") {
         const sel = [...selection.values()][0]
         const service = sel.names[0]
@@ -834,7 +846,8 @@ export default Plugin.define({
         // Switching the `.env` section a target needs is explicit (`--switch-env`, or `switchEnv`
         // in the tool) and always reported as `.env ANDROID → IOS`; without it `up` only verifies.
         switchEnv: flags.has("switch-env"),
-        closePanel: flags.has("close"),
+        // `down` closes the app's panel once it has ended; `--keep` leaves it open (`--close` is the default now)
+        closePanel: !flags.has("keep"),
         force: flags.has("force"),
         waitMs,
         strategy: parseStrategy(flagValue(argv, "strategy")) ?? parseStrategy(process.env.RUNDEV_STRATEGY),
@@ -1209,6 +1222,14 @@ export default Plugin.define({
           const results = await E.down(loaded, names, { closePanel: rc.closePanel })
           return `${upTable(results)}\n\n(${((Date.now() - t0) / 1000).toFixed(1)}s)`
         }
+        case "reload": {
+          const t0 = Date.now()
+          // A bare `reload` reloads every app panel the manifest declares.
+          const names = services.length ? services : E.interactiveNames(loaded)
+          if (!names.length) return "this manifest declares no interactive service (an app panel) to reload"
+          const results = await E.reload(loaded, names, { hot: flags.has("hot"), targets })
+          return `${upTable(results)}\n\n(${((Date.now() - t0) / 1000).toFixed(1)}s)`
+        }
         case "logs": {
           const name = services[0]
           if (!name) return "usage: /rundev logs <service>"
@@ -1226,8 +1247,8 @@ export default Plugin.define({
         }
         default:
           return (
-            `verbs: init · up · status · down · logs · doctor · env · ports · uninstall\n` +
-            `examples:\n  /rundev init --guided   (let the agent propose the manifest)\n  /rundev up\n  /rundev up app@ios\n  /rundev up --dry-run app@ios   (plan: ports, commands, device)\n  /rundev up app --force   (relaunch the panel it already opened)\n  /rundev up api app@ios   (from inside a workspace member: api may live in another member)\n  /rundev up acme-app:app@ios   (member:service@target)\n  /rundev down --all\n  /rundev logs api\n  /rundev ports   (this project's ports: standard? shared with other projects? who holds them now?)\n  /rundev ports --all   (every port two known projects both declare)\n  /rundev ports --index ~/Git   (register the manifests under a directory, once)\n  /rundev uninstall --dry-run`
+            `verbs: init · up · status · reload · down · logs · doctor · env · ports · uninstall\n` +
+            `examples:\n  /rundev init --guided   (let the agent propose the manifest)\n  /rundev up\n  /rundev up app@ios\n  /rundev up --dry-run app@ios   (plan: ports, commands, device)\n  /rundev reload app   (hot restart in the app's own panel: R; --hot for r)\n  /rundev up app --force   (relaunch the app in the panel it already has)\n  /rundev up api app@ios   (from inside a workspace member: api may live in another member)\n  /rundev up acme-app:app@ios   (member:service@target)\n  /rundev down --all\n  /rundev logs api\n  /rundev ports   (this project's ports: standard? shared with other projects? who holds them now?)\n  /rundev ports --all   (every port two known projects both declare)\n  /rundev ports --index ~/Git   (register the manifests under a directory, once)\n  /rundev uninstall --dry-run`
           )
       }
     }
@@ -1236,7 +1257,7 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "rundev",
-        description: "Repo dev environment: init · up · status · down · logs · doctor · env · ports · uninstall",
+        description: "Repo dev environment: init · up · status · reload · down · logs · doctor · env · ports · uninstall",
         execute: async ({ sessionID, prompt }: any) => {
           const raw = String(prompt?.text ?? "").trim()
           const argv = raw.split(/\s+/).filter(Boolean)
@@ -1315,7 +1336,7 @@ export default Plugin.define({
         description: [
           `Starts the missing local services declared in .opencode/rundev.json. Call it only when the user asked for it in this conversation: a restart/"continue where you left off" notice or an old request that was already stopped is not a request — check status and ask.`,
           `Services accept a target ("app@<target>") and, in a workspace, a member ("member:service@target"); a bare service name resolves to the member that declares it, from the root or from inside any member. Declared requires and workspace dependencies come up first, and every port is preflighted: a port taken by another process blocks the start instead of failing later.`,
-          `Idempotent and safe to call in parallel: it never reopens a panel it already launched (force relaunches), and "starting" means it is booting — wait and check status, do not call it again. The app's panel opens in the terminal that hosts this session, never in another window. dryRun reports the plan without starting anything.`,
+          `Idempotent and safe to call in parallel: it never reopens a panel it already launched, and "starting" means it is booting — wait and check status, do not call it again. The app's panel opens in the terminal that hosts this session, never in another window; an app that ended, or one relaunched with force, runs again in the panel it already has. After a code change in a running app, call reload, not force. dryRun reports the plan without starting anything.`,
           catalog.text,
         ].join(" "),
         input: {
@@ -1323,7 +1344,7 @@ export default Plugin.define({
           properties: {
             services: { type: "array", items: { type: "string" }, description: "Empty = the repo default. `app`, `app@ios`, `member`, `member:service@target`" },
             wait: { type: "number", description: "max ms to wait for readiness" },
-            force: { type: "boolean", description: "Relaunch what is already up, interactive panels included" },
+            force: { type: "boolean", description: "Relaunch what is already up; an app is relaunched in its own panel (full build). For a code change in a running app use reload" },
             dryRun: { type: "boolean", description: "Report ports, commands and the resolved device without starting anything" },
             switchEnv: {
               type: "boolean",
@@ -1352,24 +1373,45 @@ export default Plugin.define({
         ...toolBase,
         name: "down",
         description:
-          "Stops what rundev started. With no argument it stops everything the manifest declares: processes, containers, the app's panel (Ctrl+C is sent to it) and an emulator or simulator only if rundev booted it (one you had open is left alone). In a workspace, name the members/services; the answer lists the dependencies it leaves running.",
+          "Stops what rundev started. With no argument it stops everything the manifest declares: processes, containers, the app (Ctrl+C is sent to its panel, which is then closed) and an emulator or simulator only if rundev booted it (one you had open is left alone). In a workspace, name the members/services; the answer lists the dependencies it leaves running.",
         input: {
           type: "object",
           properties: {
             services: { type: "array", items: { type: "string" } },
             all: { type: "boolean", description: "Every member of the workspace" },
-            closePanel: { type: "boolean", description: "Also close the app's panel once what ran in it has ended" },
+            keepPanel: { type: "boolean", description: "Leave the app's panel open at its prompt (by default it is closed once the app has ended)" },
+            closePanel: { type: "boolean", description: "Deprecated: closing the panel is the default now" },
           },
           additionalProperties: false,
         },
         execute: async (input: any, context: any) => ({
           content: await execute(
             "down",
-            [...plainNames(input?.services), ...(input?.all ? ["--all"] : []), ...(input?.closePanel ? ["--close"] : [])],
+            [...plainNames(input?.services), ...(input?.all ? ["--all"] : []), ...(input?.keepPanel ? ["--keep"] : [])],
             context?.sessionID,
             undefined,
             { signal: context?.signal, onEvent: progressFrom(context) },
           ),
+        }),
+      })
+      editor.add({
+        ...toolBase,
+        name: "reload",
+        description:
+          "Reloads a running app in the panel rundev opened for it, with no new panel and no new build: for `flutter run` a hot restart (R; `hot: true` sends r, a hot reload that keeps the app's state). Use it after a code change. It never launches anything: a change to dependencies, native code, assets, .env or --dart-define needs up with force, which relaunches in the same panel. rundev cannot read the panel: the result shows there and on the device. With no services it reloads every app panel.",
+        input: {
+          type: "object",
+          properties: {
+            services: { type: "array", items: { type: "string" }, description: "`app`, `app@android`, `member:service`; empty = every interactive service" },
+            hot: { type: "boolean", description: "Hot reload (r, keeps state) instead of hot restart (R)" },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => ({
+          content: await execute("reload", [...plainNames(input?.services), ...(input?.hot ? ["--hot"] : [])], context?.sessionID, undefined, {
+            signal: context?.signal,
+            onEvent: progressFrom(context),
+          }),
         }),
       })
       editor.add({

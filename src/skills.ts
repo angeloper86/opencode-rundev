@@ -19,7 +19,7 @@ unknown, say so and suggest one. Only the fields below exist — anything else i
 |---|---|---|---|---|
 | \`compose\` | a docker compose service | \`file\`, \`service\` | \`docker compose ps\` | \`docker compose stop\` (never \`-v\`) |
 | \`process\` | a host server (\`yarn dev\`, \`deno task dev\`) | \`up\` | pidfile + \`check\`/\`health\` | SIGTERM to the process group |
-| \`interactive\` | something that opens a terminal (\`flutter run\`) | \`up\` or \`targets\` | \`check\` when declared, else the panel itself | rundev forgets the panel (\`down\`) |
+| \`interactive\` | something that opens a terminal (\`flutter run\`) | \`up\` or \`targets\` | \`check\` when declared, else the panel itself | Ctrl+C in its panel, then the panel is closed (\`down\`) |
 | \`browser\` | Chrome with a project profile | \`url\` or \`port\` | pgrep by profile | closes that profile |
 | \`emulator\` | an Android AVD | \`avd\` | \`adb devices\` + \`adb emu avd name\` | \`adb emu kill\` — only the one rundev booted |
 | \`simulator\` | an iOS simulator | \`device\` | \`xcrun simctl list booted\` | \`simctl shutdown\` — only the one rundev booted |
@@ -174,7 +174,9 @@ It is never a default and never a way to "finish the job".
 | \`up({ services: ["app@ios"] })\` | starts what is missing **in order**: \`requires\` first (simulator → app), every port preflighted, bounded waits. |
 | \`up({ services: ["api", "app@ios"] })\` | several services, each with its target. |
 | \`up({ dryRun: true, services: ["app@ios"] })\` | the plan (ports, commands, device, \`.env\` warnings) **without starting anything**. |
-| \`down({})\` | stops what rundev started: processes, containers, the app (Ctrl+C goes to **its panel**), and the emulator/simulator **it** booted. |
+| \`reload({ services: ["app"] })\` | after a code change in a running app: hot restart (\`R\`) **in its own panel**, seconds, no new panel. \`hot: true\` sends \`r\` (keeps the app's state). |
+| \`up({ services: ["app"], force: true })\` | relaunches the app **in the panel it already has** (full build): only for dependencies, native code, assets, \`.env\` or \`--dart-define\`. |
+| \`down({})\` | stops what rundev started: processes, containers, the app (Ctrl+C goes to **its panel**, which is then closed; \`keepPanel: true\` leaves it open), and the emulator/simulator **it** booted. |
 | \`logs({ service: "api" })\` | last lines of the service log. |
 | \`up({ services: ["app@ios"], switchEnv: true })\` | same, and if the target needs another \`.env\` section (ANDROID → IOS) it switches it first and says so. |
 | \`env({})\` | the \`.env\` sections and which one is active (never the values). |
@@ -216,6 +218,8 @@ database and the api come up), so one \`up\` with everything you need is faster 
 - **\`requires db, which failed: …\`** — the dependent was not started on purpose. Fix the failed one first.
 - **\`simulator "…" is not booted: flutter will have to choose\`** — the plan found no device for that target.
 - **\`the panel owns its output\`** — an interactive service has no captured log; use its \`check\` or the device.
+- **One app, one panel.** Never relaunch an app to see a code change: \`reload\` it. A \`reload\` that answers
+  \`failed\` says what to call instead (\`up\` when the app ended, \`up … force: true\` for a command with no reload key).
 
 ## Workspace (sibling repos)
 A workspace is a folder with \`rundev.workspace.json\` and several repos, each with its own manifest.

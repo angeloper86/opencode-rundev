@@ -37,11 +37,14 @@ interface Osa {
   err: string
 }
 
-/** Runs AppleScript (one `-e` per line). Never throws. */
+/**
+ * Runs AppleScript (one `-e` per line). Never throws. `RUNDEV_OSASCRIPT` swaps the
+ * interpreter: the tests point it at a fake Ghostty, so no real panel ever opens.
+ */
 export function osa(lines: string[], timeoutMs = 20_000): Promise<Osa> {
   return new Promise((resolve) => {
     execFile(
-      "/usr/bin/osascript",
+      process.env.RUNDEV_OSASCRIPT || "/usr/bin/osascript",
       lines.flatMap((line) => ["-e", line]),
       { timeout: timeoutMs },
       (err: any, stdout, stderr) => {
@@ -252,4 +255,59 @@ export async function probePanel(terminalId: string): Promise<PanelProbe | null>
   if (!t) return { exists: false }
   const command = await commandOf(t.pid)
   return { exists: true, command, idle: isShell(command) }
+}
+
+/** Types `line` and Enter into THAT terminal (by id): the way a panel's shell is given its command again. */
+async function typeInPanel(terminalId: string, line: string): Promise<boolean> {
+  const r = await osa(
+    ['tell application "Ghostty"', `input text ${q(line)} to (${byId(terminalId)})`, `send key "enter" to (${byId(terminalId)})`, "end tell"],
+    10_000,
+  )
+  return r.code === 0
+}
+
+export interface RelaunchResult {
+  /**
+   * relaunched: the command runs again in the same panel · still-running: Ctrl+C did not end
+   * what ran there, so nothing was typed · gone / unknown: there is no panel to reuse.
+   */
+  state: "relaunched" | "still-running" | "gone" | "unknown"
+  /** What ran in the panel before (when something did). */
+  command?: string
+  /** It was running and Ctrl+C ended it (false: the panel was already at its prompt). */
+  stopped?: boolean
+}
+
+/**
+ * Runs `line` again in the panel rundev opened before, instead of splitting a new one:
+ * Ctrl+C to what runs there (only when something does), then the line into its shell.
+ * A panel that does not end with Ctrl+C is left as it is — two apps on one device is worse.
+ */
+export async function relaunchInPanel(terminalId: string, line: string): Promise<RelaunchResult> {
+  const stop = await interruptPanel(terminalId)
+  if (stop.state === "gone" || stop.state === "unknown") return { state: stop.state }
+  if (stop.state === "still-running") return { state: "still-running", command: stop.command }
+  if (!(await typeInPanel(terminalId, line))) return { state: "unknown" }
+  return { state: "relaunched", command: stop.command, stopped: stop.state === "stopped" }
+}
+
+export interface ReloadResult {
+  /** sent: the key went to the panel · idle: what ran there has ended · gone: the panel was closed · unknown: Ghostty could not be asked. */
+  state: "sent" | "idle" | "gone" | "unknown"
+  command?: string
+}
+
+/**
+ * Sends a reload key to what runs in the panel (`r`, or shift+`r` for `R`), addressed by id like
+ * the Ctrl+C of `interruptPanel`. Only to a panel that is running something: a key typed at a
+ * shell prompt would land in the shell.
+ */
+export async function reloadPanel(terminalId: string, key: "r" | "R"): Promise<ReloadResult> {
+  const probe = await probePanel(terminalId)
+  if (!probe) return { state: "unknown" }
+  if (!probe.exists) return { state: "gone" }
+  if (probe.idle) return { state: "idle", command: probe.command }
+  const modifiers = key === "R" ? ' modifiers "shift"' : ""
+  const r = await osa(['tell application "Ghostty"', `send key "r"${modifiers} to (${byId(terminalId)})`, "end tell"], 10_000)
+  return r.code === 0 ? { state: "sent", command: probe.command } : { state: "unknown" }
 }

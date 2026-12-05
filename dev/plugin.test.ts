@@ -8,6 +8,7 @@
  */
 
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
@@ -923,6 +924,139 @@ exit 0
     delete process.env.RUNDEV_FLUTTER
   }
 })
+
+// ═══════════════════════════════ the app's panel is one: reloaded, relaunched and closed in place
+// A fake `osascript` plays Ghostty (dev/fake-osascript.cjs): it keeps the terminals in a JSON file and
+// logs every split, key, typed line and close, so no real panel opens.
+const appLooksRunning = spawn("sleep", ["600"], { stdio: "ignore" }) // `flutter run`, seen from outside
+const shellAtPrompt = spawn("/bin/sh", ["-c", "sleep 600; :"], { stdio: "ignore" }) // a panel back at its prompt
+const savedStrategy = process.env.RUNDEV_STRATEGY
+
+interface Ghostty {
+  p: Loaded
+  dir: string
+  session: string
+  log: () => Array<{ op: string; id: string; key?: string; line?: string }>
+  state: () => any
+  setPid: (id: string, which: "running" | "idle") => void
+  marker: () => any
+}
+
+async function ghostty(name: string, up = "flutter run"): Promise<Ghostty> {
+  const dir = path.join(base, name)
+  write(path.join(dir, ".opencode/rundev.json"), { version: 1, services: { app: { kind: "interactive", up } } })
+  const file = path.join(base, `${name}.ghostty.json`)
+  const tty = `/dev/ttys8${count}`
+  write(file, {
+    seq: 0,
+    running: appLooksRunning.pid,
+    idle: shellAtPrompt.pid,
+    terminals: [{ id: "HOST", tty, pid: process.pid, cwd: dir }],
+    log: [],
+  })
+  const session = `ses_${name}`
+  registerClient({ pid: process.pid, tty, dir, sessionID: session }) // the TUI of that session lives in HOST
+  process.env.RUNDEV_OSASCRIPT = path.join(import.meta.dirname, "fake-osascript.cjs")
+  process.env.FAKE_GHOSTTY_STATE = file
+  process.env.RUNDEV_STRATEGY = "ghostty-api"
+  const state = () => JSON.parse(fs.readFileSync(file, "utf8"))
+  const markerFile = path.join(dir, ".opencode/.rundev/app.panel.json")
+  return {
+    p: await load(dir, { [session]: dir }),
+    dir,
+    session,
+    state,
+    log: () => state().log,
+    setPid: (id, which) => {
+      const s = state()
+      s.terminals.find((t: any) => t.id === id).pid = which === "running" ? appLooksRunning.pid : shellAtPrompt.pid
+      fs.writeFileSync(file, JSON.stringify(s))
+    },
+    marker: () => (fs.existsSync(markerFile) ? JSON.parse(fs.readFileSync(markerFile, "utf8")) : null),
+  }
+}
+
+await test("reload: a hot restart (shift+R) goes to the app's own panel, and nothing new opens", async () => {
+  const g = await ghostty("panel-reload")
+  const up = await g.p.call("up", { services: ["app"] }, g.session)
+  assert.match(up, /ok\s+app\s+started/, up)
+  const out = await g.p.call("reload", { services: ["app"] }, g.session)
+  assert.match(out, /app\s+reloaded/, out)
+  assert.match(out, /hot restart \(R\)/, out)
+  assert.deepEqual(g.log().map((l) => l.op), ["split", "key"], JSON.stringify(g.log()))
+  assert.equal(g.log()[1].key, "R")
+  assert.equal(g.log()[1].id, g.log()[0].id, "the key went to the panel rundev opened")
+  const hot = await g.p.call("reload", { services: ["app"], hot: true }, g.session)
+  assert.match(hot, /hot reload \(r\)/, hot)
+  assert.equal(g.log()[2].key, "r")
+  assert.match(await g.p.run("reload app", g.session), /app\s+reloaded/, "the person's /rundev reload does the same")
+})
+
+await test("reload says what to do instead when there is nothing to reload, and sends nothing", async () => {
+  const none = await ghostty("panel-reload-none")
+  assert.match(await none.p.call("reload", { services: ["app"] }, none.session), /no panel opened by rundev.*up/)
+  const repl = await ghostty("panel-reload-repl", "node --interactive")
+  await repl.p.call("up", { services: ["app"] }, repl.session)
+  const out = await repl.p.call("reload", { services: ["app"] }, repl.session)
+  assert.match(out, /no reload key.*node --interactive.*up --force/, out)
+  assert.deepEqual(repl.log().map((l) => l.op), ["split"], "no key was sent to a command rundev does not know")
+  const ended = await ghostty("panel-reload-ended")
+  await ended.p.call("up", { services: ["app"] }, ended.session)
+  ended.setPid("PANEL-1", "idle")
+  assert.match(await ended.p.call("reload", { services: ["app"] }, ended.session), /ended in its panel.*up/)
+  assert.deepEqual(ended.log().map((l) => l.op), ["split"])
+})
+
+await test("up --force relaunches the app in the same panel: ctrl+C, then the command again — no second panel", async () => {
+  const g = await ghostty("panel-force")
+  await g.p.call("up", { services: ["app"] }, g.session)
+  const out = await g.p.call("up", { services: ["app"], force: true }, g.session)
+  assert.match(out, /ok\s+app\s+started/, out)
+  assert.match(out, /relaunched in its own panel/, out)
+  assert.deepEqual(g.log().map((l) => l.op), ["split", "ctrl-c", "type"], JSON.stringify(g.log()))
+  assert.equal(g.log()[2].id, "PANEL-1")
+  assert.match(String(g.log()[2].line), /flutter run/)
+  assert.equal(g.marker()?.terminalId, "PANEL-1", "the panel is still the one rundev remembers")
+})
+
+await test("up after the app ended reuses its panel at the prompt instead of opening another", async () => {
+  const g = await ghostty("panel-idle")
+  await g.p.call("up", { services: ["app"] }, g.session)
+  g.setPid("PANEL-1", "idle")
+  const marker = g.marker()
+  write(path.join(g.dir, ".opencode/.rundev/app.panel.json"), { ...marker, startedAt: marker.startedAt - 60_000 }) // past settling
+  const out = await g.p.call("up", { services: ["app"] }, g.session)
+  assert.match(out, /ok\s+app\s+started/, out)
+  assert.deepEqual(g.log().map((l) => l.op), ["split", "type"], JSON.stringify(g.log()))
+  assert.equal(g.log()[1].id, "PANEL-1")
+})
+
+await test("down stops the app and closes its panel; keepPanel leaves it open for the next up", async () => {
+  const g = await ghostty("panel-down")
+  await g.p.call("up", { services: ["app"] }, g.session)
+  const down = await g.p.call("down", { services: ["app"] }, g.session)
+  assert.match(down, /and closed it/, down)
+  assert.deepEqual(g.log().map((l) => l.op), ["split", "ctrl-c", "close"], JSON.stringify(g.log()))
+  assert.equal(g.marker(), null)
+  assert.equal(g.state().terminals.length, 1, "only the OpenCode terminal is left")
+
+  await g.p.call("up", { services: ["app"] }, g.session)
+  const kept = await g.p.call("down", { services: ["app"], keepPanel: true }, g.session)
+  assert.ok(!/closed it/.test(kept), kept)
+  assert.equal(g.state().terminals.length, 2, "the panel stays")
+})
+
+await test("reload at a workspace root finds the member that declares the app", async () => {
+  const out = await (await load(acme)).call("reload", { services: ["app"] })
+  assert.match(out, /acme-app/, out)
+  assert.match(out, /app\s+failed\s+no panel opened by rundev/, out)
+})
+
+process.env.RUNDEV_STRATEGY = savedStrategy
+delete process.env.RUNDEV_OSASCRIPT
+delete process.env.FAKE_GHOSTTY_STATE
+appLooksRunning.kill()
+shellAtPrompt.kill()
 
 fs.rmSync(clientsDir, { recursive: true, force: true })
 fs.rmSync(projectsDir, { recursive: true, force: true })

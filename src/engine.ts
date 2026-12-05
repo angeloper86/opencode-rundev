@@ -10,7 +10,7 @@
 import { execFile, spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
-import { interruptPanel, probePanel } from "./ghostty.ts"
+import { interruptPanel, probePanel, reloadPanel } from "./ghostty.ts"
 import {
   composeFiles,
   listenPort,
@@ -1422,7 +1422,7 @@ export interface UpResult {
    * `starting`: the process is alive and booting, not ready yet — it is NOT a
    * failure and running `up` again will not speed it up (it waits, never restarts).
    */
-  action: "started" | "already" | "starting" | "blocked" | "manual" | "failed" | "stopped" | "planned"
+  action: "started" | "already" | "starting" | "blocked" | "manual" | "failed" | "stopped" | "planned" | "reloaded"
   detail: string
   pid?: number
 }
@@ -1436,15 +1436,20 @@ export interface LaunchResult {
   starting?: boolean
   /** Ghostty terminal id of the panel, to check later that it is still there. */
   terminalId?: string
+  /** The launch failed but the previous panel is still there and running: keep remembering it. */
+  keepPrevious?: boolean
 }
 
 export interface UpOptions {
   /** Bounded wait for readiness (ms). 0 = fire and report. */
   waitMs?: number
-  /** Relaunch what is already up (`--force`), panels included. */
+  /** Relaunch what is already up (`--force`), panels included — an app in the panel it already has. */
   force?: boolean
-  /** Launcher for interactive services (the plugin wires the terminal here). */
-  launch?: (plan: LaunchPlan) => Promise<LaunchResult>
+  /**
+   * Launcher for interactive services (the plugin wires the terminal here). `previous` is the panel
+   * rundev opened for the service before, if it remembers one: the launcher reuses it.
+   */
+  launch?: (plan: LaunchPlan, previous?: PanelState) => Promise<LaunchResult>
   /** `app` → `ios`: which target to launch per interactive service. */
   targets?: Record<string, string>
   /** Report what would happen (ports, deps, commands) without starting anything. */
@@ -1857,9 +1862,16 @@ async function upLocked(loaded: Loaded, names: string[], opts: UpOptions): Promi
     // A fresh launch supersedes whatever was recorded — and a failed one leaves
     // no marker behind, so the next `up` is allowed to retry. Panels open one at
     // a time: two splits racing for the same terminal would shuffle the layout.
+    // The panel it had is handed to the launcher, which relaunches there instead
+    // of opening another one next to it.
+    const previous = readPanel(loaded.root, name)
     clearPanel(loaded.root, name)
     const launch = opts.launch
-    const r = await withLock(`${loaded.root}#panels`, () => launch(plan as LaunchPlan))
+    const r = await withLock(`${loaded.root}#panels`, () => launch(plan as LaunchPlan, previous ?? undefined))
+    if (!r.ok && r.keepPrevious && previous) {
+      const { name: _name, ...kept } = previous
+      writePanel(loaded.root, name, kept)
+    }
     if (r.ok && r.manual) {
       // Nothing was started (no scriptable terminal): the command is on the
       // clipboard. No marker either — the next `up` must offer it again.
@@ -1919,7 +1931,11 @@ async function planLine(loaded: Loaded, name: string, svc: Service, opts: UpOpti
 }
 
 export interface DownOptions {
-  /** Also close the panel once what ran in it has ended (never while something still runs). */
+  /**
+   * Close the app's panel once what ran in it has ended (never while something still runs).
+   * On by default: a stopped app's panel left at its prompt is a terminal the person closes by hand.
+   * `false` keeps it open.
+   */
   closePanel?: boolean
 }
 
@@ -1958,7 +1974,7 @@ async function downLocked(loaded: Loaded, names: string[], opts: DownOptions): P
       } else {
         // The panel is ours (we opened it, by id): stop what runs in it. Ctrl+C goes to
         // THAT terminal, and only while something other than a shell prompt is running.
-        const res = await interruptPanel(panel.terminalId, { close: opts.closePanel })
+        const res = await interruptPanel(panel.terminalId, { close: opts.closePanel !== false })
         const closed = res.closed ? " and closed it" : ""
         r =
           res.state === "stopped"
@@ -1978,6 +1994,77 @@ async function downLocked(loaded: Loaded, names: string[], opts: DownOptions): P
   }
   await statusAll(loaded) // refresh the snapshot: the sidebar must not go stale
   return results
+}
+
+// ─────────────────────────────────────────────────────────────────── reload
+
+/**
+ * The key that reloads what runs in a panel, by its command; undefined when rundev knows none.
+ * `flutter run` (also through `fvm`): `R` is a hot restart (the app starts over with the new code),
+ * `r` a hot reload (keeps the state; misses changes to `main`, initializers and globals).
+ */
+export function reloadKeyFor(command: string, hot = false): "r" | "R" | undefined {
+  return /\bflutter\s+run\b/.test(command) ? (hot ? "r" : "R") : undefined
+}
+
+/** The interactive services of the manifest: what a bare `reload` reloads. */
+export function interactiveNames(loaded: Loaded): string[] {
+  return Object.entries(loaded.manifest.services)
+    .filter(([, svc]) => svc.kind === "interactive")
+    .map(([name]) => name)
+}
+
+export interface ReloadOptions {
+  /** A hot reload (`r`, keeps the app's state) instead of a hot restart (`R`). */
+  hot?: boolean
+  /** `app` → `ios`: the target the caller expects the panel to run. */
+  targets?: Record<string, string>
+}
+
+/**
+ * Reloads an app in the panel rundev opened for it: a key sent to that terminal (by id), with no
+ * new panel and no new build. It never launches anything: what it cannot reload, it says how to.
+ */
+export async function reload(loaded: Loaded, names: string[], opts: ReloadOptions = {}): Promise<UpResult[]> {
+  const emitEv = (ev: RundevEvent) => emit(loaded.root, ev)
+  emitEv({ type: "event", level: "info", message: `reload: ${names.join(", ")}` })
+  const results: UpResult[] = []
+  for (const name of names) {
+    const r = await withLock(`${loaded.root}#panels`, () => reloadOne(loaded, name, opts))
+    emitEv({ type: "event", level: r.action === "reloaded" ? "ok" : "warn", service: name, message: r.detail })
+    results.push(r)
+  }
+  return results
+}
+
+async function reloadOne(loaded: Loaded, name: string, opts: ReloadOptions): Promise<UpResult> {
+  const svc = loaded.manifest.services[name]
+  const failed = (detail: string): UpResult => ({ name, action: "failed", detail })
+  if (!svc) return failed("not in the manifest")
+  if (svc.kind !== "interactive") return failed(`reload is for an app's panel; a ${svc.kind} service is restarted with up --force`)
+  const panel = readPanel(loaded.root, name)
+  if (!panel) return failed("no panel opened by rundev: start it with up")
+  const wanted = opts.targets?.[name]
+  if (wanted && panel.target && wanted !== panel.target) {
+    return failed(`its panel runs ${panel.target}, not ${wanted}: up ${name}@${wanted} --force relaunches it there`)
+  }
+  if (!panel.terminalId) {
+    return failed("its panel was opened without Ghostty's scripting API, so rundev cannot send it a key: reload it in the panel itself")
+  }
+  const key = reloadKeyFor(panel.command, opts.hot)
+  if (!key) return failed(`rundev knows no reload key for \`${panel.command}\`: up --force relaunches it in its own panel`)
+  const r = await reloadPanel(panel.terminalId, key)
+  if (r.state === "gone") return failed("its panel was closed: up opens a new one")
+  if (r.state === "idle") return failed("the app ended in its panel (it is at its prompt): up relaunches it there")
+  if (r.state === "unknown") return failed("Ghostty could not be asked: press R in the app's panel")
+  const what = key === "R" ? "hot restart (R)" : "hot reload (r)"
+  return {
+    name,
+    action: "reloaded",
+    detail:
+      `${what} sent to its panel (${r.command}) · rundev cannot read the panel: the result shows there and on the device · ` +
+      `a change to dependencies, native code, assets, .env or --dart-define needs up --force`,
+  }
 }
 
 // ───────────────────────────────────────────────────────────────────── logs

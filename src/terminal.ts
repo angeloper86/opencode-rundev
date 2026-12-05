@@ -9,7 +9,7 @@
  */
 
 import { run } from "./engine.ts"
-import { ghosttyStatus, listTerminals, pickHostTerminal, splitTerminal } from "./ghostty.ts"
+import { ghosttyStatus, listTerminals, pickHostTerminal, relaunchInPanel, splitTerminal } from "./ghostty.ts"
 import { quoteForTyping } from "./manifest.ts"
 
 /**
@@ -41,6 +41,8 @@ export interface PanelRequest {
   direction?: "down" | "right"
   /** Leave the keyboard in the new panel (default: it stays where it was). */
   focus?: boolean
+  /** Ghostty id of the panel rundev opened for this service before: it is reused instead of splitting another. */
+  reuse?: string
 }
 
 export interface PanelResult {
@@ -54,6 +56,8 @@ export interface PanelResult {
   detail: string
   /** Ghostty terminal id of the panel, to check later that it is still there. */
   terminalId?: string
+  /** The previous panel is still there and still running: it stays the one rundev remembers. */
+  keepPrevious?: boolean
 }
 
 /** `cd '<cwd>' && echo '[rundev] label' && command`; null when the path cannot be quoted. */
@@ -126,6 +130,31 @@ export async function openPanel(req: PanelRequest): Promise<PanelResult> {
   if (strategy === "ghostty-api") {
     // A fresh split is already in `cwd`; the `cd` guard only matters for a paste.
     const line = guarded ?? buildLine(req, false) ?? req.command
+    // The panel this service had is reused: one app, one panel, however many relaunches.
+    if (req.reuse) {
+      const again = await relaunchInPanel(req.reuse, line)
+      if (again.state === "relaunched") {
+        return {
+          ok: true,
+          manual: false,
+          strategy,
+          line,
+          terminalId: req.reuse,
+          detail: `relaunched in its own panel (${again.stopped ? `ctrl+C to ${again.command}, then the command again` : "it was at its prompt"})`,
+        }
+      }
+      if (again.state === "still-running") {
+        return {
+          ok: false,
+          manual: false,
+          strategy,
+          line,
+          keepPrevious: true,
+          detail: `ctrl+C did not end ${again.command ?? "the app"} in its panel — press ctrl+C there, then up again (no second panel was opened)`,
+        }
+      }
+      // gone, or Ghostty could not be asked: a new panel, as for a first launch
+    }
     const terminals = await listTerminals()
     if (!terminals) return manual(strategy, guarded ?? line, "could not read Ghostty's terminals")
     const pick = await pickHostTerminal({ sessionID: req.sessionID, dir: req.dir ?? req.cwd, terminals })
